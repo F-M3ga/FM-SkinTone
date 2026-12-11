@@ -1,3 +1,4 @@
+#include "SkinTone.h"
 #include "UI.h"
 
 namespace
@@ -19,8 +20,20 @@ namespace
 
 	void OnMessage(SKSE::MessagingInterface::Message* a_msg)
 	{
-		if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
+		switch (a_msg->type) {
+		case SKSE::MessagingInterface::kDataLoaded:
 			FMST::UI::Register();
+			FMST::OnDataLoaded();
+			break;
+		case SKSE::MessagingInterface::kPreLoadGame:
+		case SKSE::MessagingInterface::kNewGame:
+			FMST::OnPreLoad();
+			break;
+		case SKSE::MessagingInterface::kPostLoadGame:
+			FMST::OnPostLoad();
+			break;
+		default:
+			break;
 		}
 	}
 }
@@ -30,6 +43,8 @@ SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
 	SKSE::Init(a_skse);
 	SetupLog();
 	logger::info("FM-SkinTone {} loaded", SKSE::PluginDeclaration::GetSingleton()->GetVersion().string());
+
+	FMST::Install();
 
 	auto messaging = SKSE::GetMessagingInterface();
 	if (!messaging || !messaging->RegisterListener(OnMessage)) {

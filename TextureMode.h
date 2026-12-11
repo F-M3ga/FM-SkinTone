@@ -13,6 +13,7 @@ namespace FMST::Tex
 		float contrast{ 1.0f };    // >1 deepens dark parts, <1 lifts them
 		float saturation{ 1.0f };  // 0 = grey, 1 = unchanged
 		float color[3]{ 1.0f, 1.0f, 1.0f };
+		float opacity{ 1.0f };  // 0 = original texture, 1 = full recolour
 
 		bool operator==(const Params&) const = default;
 	};
@@ -28,6 +29,8 @@ namespace FMST::Tex
 		float bodyTint[3]{ 1, 1, 1 };      // the body's skin tint colour (shader constant)
 		std::string faceTintPath;          // the face's FaceGen tint texture, if it is a file
 		float faceTintFallback[3]{ 1, 1, 1 };  // used when there is no tint file (the player)
+		bool tintRecolored{ false };       // the tint (makeup) texture is recoloured too
+		Params tintParams;                 // ... with these values
 
 		bool operator==(const Match&) const = default;
 	};
@@ -36,8 +39,9 @@ namespace FMST::Tex
 	// a_slot: -1 takes a free slot; the slot index is written back.
 	// When the copy is ready the material's diffuse texture is swapped, but only if the property
 	// still shows a_ours (so nothing happens when the game rebuilt the character meanwhile).
+	// a_faceTint: the copy replaces the FaceGen tint texture (makeup) instead of the diffuse
 	bool Request(RE::BSLightingShaderProperty* a_lsp, RE::BSShaderMaterial* a_ours, const std::string& a_path,
-		const Params& a_params, const Match& a_match, int& a_slot);
+		const Params& a_params, const Match& a_match, int& a_slot, bool a_faceTint = false);
 
 	// main thread: free a slot (the caller puts the original diffuse back)
 	void Release(int a_slot);

@@ -1,10 +1,18 @@
 #pragma once
 
 // FM-SkinTone: changes the skin of one character while the game runs.
-// Nothing is written to the save or to game files: a new load, a cell change or new armor on
-// the body brings the original skin back. Only presets are files, and only when you save one.
+// Game files are never changed. With "Keep" on, the settings of a character are stored in the
+// SKSE co-save of your save game and put back after loading, cell changes and armor changes.
+// Presets are separate files, made only when you save one.
 namespace FMST
 {
+	enum Part : int
+	{
+		kBody = 1,
+		kFace = 2,
+		kAllParts = kBody | kFace,
+	};
+
 	enum Mode : int
 	{
 		kShaderMode = 0,   // changes the skin shader values (fast, light)
@@ -35,12 +43,30 @@ namespace FMST
 		float rim{ 1.0f };     // rim light around the edges of the body
 		float gloss{ 1.0f };   // specular shine
 		float glossColor[3]{ 1.0f, 1.0f, 1.0f };
+
+		// which parts are changed (set by Apply body / Apply face)
+		bool body{ true };
+		bool face{ true };
+		// remember for this character in this save and put it back after loading, cell changes and armor changes
+		bool keep{ true };
+
+		// how much of the new skin colour shows: 0 = original skin, 1 = full change (keep last: co-save layout)
+		float opacity{ 1.0f };
+		bool genitals{ false };  // also recolour schlong / genital meshes (futa); keep after opacity: co-save layout
+
+		// 0.7 (new fields only at the end: co-save layout)
+		float shineSize{ 1.0f };      // size of the shine spot: >1 bigger and softer, <1 smaller and sharper
+		bool recolorMakeup{ false };  // texture mode: also recolour the face tint (makeup) of NPCs
 	};
+	static_assert(std::is_trivially_copyable_v<Values>);
 
 	struct Target
 	{
 		RE::FormID id{ 0 };
+		RE::FormID baseId{ 0 };
 		std::string name;
+		std::string key;  // for preset assignments: the character, or its base when it was made in game
+		bool keyIsBase{ false };
 	};
 
 	// all of these may be called from the menu (render) thread: the game work runs as an SKSE task
@@ -51,8 +77,39 @@ namespace FMST
 	Values GetValues(RE::FormID a_id);
 	void SetValues(RE::FormID a_id, const Values& a_values);
 
-	void Apply();  // apply the target's values
-	void Reset();  // put the target's original skin back
+	// apply the target's values. a_parts = 0: the parts that are switched on (live preview);
+	// kBody / kFace / kAllParts: switch those parts on and change only them now
+	void Apply(int a_parts = 0);
+	void Reset();  // put the target's original skin back and forget it
+
+	// game lifecycle (main.cpp)
+	void Install();       // save game data, at SKSE load
+	void OnDataLoaded();  // game events
+	void OnPreLoad();   // before a save loads: forget the old 3D
+	void OnPostLoad();  // after a save loaded: put remembered skins back
 
 	std::string Status();
+
+	// characters near the player, for the menu (refreshed on the game thread)
+	struct NearbyActor
+	{
+		RE::FormID id{ 0 };
+		std::string name;
+		float distance{ 0.0f };  // game units
+		std::string state;       // "preset X", "kept", "changed" or empty
+	};
+	void RefreshNearby(float a_radius);
+	std::vector<NearbyActor> GetNearby();
+	void PickId(RE::FormID a_id);
+
+	// watch the characters this mod manages and repair their skin when the game rebuilt it
+	// (clothes, OStim scenes, race menu, transformations ...)
+	void SetAutoRefresh(bool a_on);
+	bool GetAutoRefresh();
+
+	// preset assignments (Assignments.json): the character always gets this preset, in every save.
+	// An assignment wins over "Keep".
+	std::optional<std::string> AssignedPreset(const Target& a_target);
+	bool AssignPreset(const std::string& a_preset, std::string& a_message);  // to the selected character, and apply now
+	bool Unassign(const std::string& a_key, std::string& a_message);
 }

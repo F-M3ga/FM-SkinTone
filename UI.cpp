@@ -2,6 +2,8 @@
 #include "Presets.h"
 #include "SkinTone.h"
 #include "TextureMode.h"
+#include "Assign.h"
+#include "Palette.h"
 
 #include "SKSEMenuFramework.h"
 
@@ -13,6 +15,7 @@ namespace FMST::UI
 
 		const ImVec4 kGrey{ 0.65f, 0.65f, 0.65f, 1.0f };
 		const ImVec4 kWarn{ 1.0f, 0.75f, 0.3f, 1.0f };
+		const ImVec4 kGreen{ 0.45f, 0.9f, 0.5f, 1.0f };
 
 		bool g_live{ true };
 
@@ -113,17 +116,152 @@ namespace FMST::UI
 			if (Button("Refresh")) {
 				RefreshPresets();
 			}
+			// assignments: this character always gets a preset, in every save
+			const auto target = GetTarget();
+			BeginDisabled(g_presetIndex < 0);
+			if (Button("Assign to this character")) {
+				AssignPreset(g_presets[g_presetIndex], g_presetMessage);
+			}
+			EndDisabled();
+			Tip("This character always gets this preset: in every save, after loading, cell changes and armor changes. "
+				"Stored in SKSE\\Plugins\\FM-SkinTone\\Assignments.json. An assigned preset wins over Keep.");
+			if (auto assigned = AssignedPreset(target)) {
+				TextColored(kGreen, "Assigned preset: %s", assigned->c_str());
+				SameLine();
+				if (SmallButton("Unassign")) {
+					Unassign(target.key, g_presetMessage);
+				}
+				TextColored(kGrey, "Slider changes are temporary. Save them to the preset to keep them.");
+			}
+
 			if (!g_presetMessage.empty()) {
 				TextColored(kGrey, "%s", g_presetMessage.c_str());
+			}
+
+			if (CollapsingHeader("All assignments")) {
+				const auto list = Assign::List();
+				if (list.empty()) {
+					TextColored(kGrey, "None yet.");
+				}
+				for (auto& e : list) {
+					PushID(e.key.c_str());
+					if (SmallButton("Unassign")) {
+						Unassign(e.key, g_presetMessage);
+					}
+					SameLine();
+					if (e.id == 0) {
+						TextColored(kGrey, "%s -> %s (plugin not loaded)", e.name.c_str(), e.preset.c_str());
+					} else {
+						Text("%s -> %s", e.name.c_str(), e.preset.c_str());
+					}
+					PopID();
+				}
 			}
 			return loaded;
 		}
 
+		char g_favName[48]{ "My colour" };
+		std::string g_favMessage;
+
+		// returns true when a swatch was picked into a_v
+		bool PaletteSection(Values& a_v)
+		{
+			if (!CollapsingHeader("Colour palette")) {
+				return false;
+			}
+			bool picked = false;
+			auto swatch = [&](const char* a_id, const Palette::Swatch& a_s) {
+				float rgb[3];
+				Palette::Preview(a_s, rgb);
+				if (ColorButton(a_id, ImVec4(rgb[0], rgb[1], rgb[2], 1.0f), ImGuiColorEditFlags_NoTooltip, ImVec2(30.0f, 30.0f))) {
+					a_v.tone = a_s.tone;
+					std::copy_n(a_s.color, 3, a_v.color);
+					picked = true;
+				}
+				Tip(a_s.name.c_str());
+			};
+
+			TextColored(kGrey, "Recommended (sets skin tone + skin colour)");
+			const auto& rec = Palette::Recommended();
+			for (std::size_t i = 0; i < rec.size(); ++i) {
+				if (i % 6 != 0) {
+					SameLine();
+				}
+				swatch(std::format("##rec{}", i).c_str(), rec[i]);
+			}
+
+			TextColored(kGrey, "Favourites");
+			const auto favs = Palette::Favourites();
+			if (favs.empty()) {
+				TextColored(kGrey, "None yet.");
+			}
+			for (std::size_t i = 0; i < favs.size(); ++i) {
+				PushID(static_cast<int>(i));
+				swatch("##fav", favs[i]);
+				SameLine();
+				Text("%s", favs[i].name.c_str());
+				SameLine();
+				if (SmallButton("Remove")) {
+					Palette::RemoveFavourite(i, g_favMessage);
+				}
+				PopID();
+			}
+			SetNextItemWidth(-160.0f);
+			InputText("##favname", g_favName, sizeof(g_favName));
+			SameLine();
+			if (Button("Add current colour")) {
+				Palette::Swatch s;
+				s.name = g_favName;
+				s.tone = a_v.tone;
+				std::copy_n(a_v.color, 3, s.color);
+				Palette::AddFavourite(s, g_favMessage);
+			}
+			Tip("Saves the current skin tone and skin colour as a favourite (Favourites.json), for every character and save.");
+			if (!g_favMessage.empty()) {
+				TextColored(kGrey, "%s", g_favMessage.c_str());
+			}
+			return picked;
+		}
+
+		float g_radius{ 1000.0f };
+		std::chrono::steady_clock::time_point g_nearbyAt{};
+
+		// characters near you: click one to pick it
+		void NearbyList()
+		{
+			const auto now = std::chrono::steady_clock::now();
+			if (now - g_nearbyAt > std::chrono::milliseconds(1000)) {
+				g_nearbyAt = now;
+				RefreshNearby(g_radius);
+			}
+			Text("Nearby (radius)");
+			Tip("Characters within this distance of you. 70 units is about 1 metre.");
+			SetNextItemWidth(-1.0f);
+			if (SliderFloat("##radius", &g_radius, 50.0f, 10000.0f, "%.0f units", ImGuiSliderFlags_Logarithmic)) {
+				g_nearbyAt = {};
+			}
+			const auto target = GetTarget();
+			const auto list = GetNearby();
+			if (BeginListBox("##nearby", ImVec2(-1.0f, 160.0f))) {
+				for (auto& a : list) {
+					PushID(static_cast<int>(a.id));
+					std::string label = a.distance > 0.0f ? std::format("{}  ({:.0f} m)", a.name, a.distance / 70.0f) : a.name;
+					if (!a.state.empty()) {
+						label += "  [" + a.state + "]";
+					}
+					if (Selectable(label.c_str(), a.id == target.id)) {
+						PickId(a.id);
+					}
+					PopID();
+				}
+				EndListBox();
+			}
+		}
+
 		void __stdcall Render()
 		{
-			TextWrapped("Change the skin of the player or one NPC. Nothing is saved in your save or in game files: "
-						"after loading a save, a cell change or new armor the skin is back to normal. "
-						"Load a preset and press Apply to get it back.");
+			TextWrapped("Change the skin of the player or one NPC. Game files are never changed. "
+						"With Keep on, the settings are stored in your save and come back after loading.");
 			Spacing();
 
 			if (Button("Player")) {
@@ -134,6 +272,15 @@ namespace FMST::UI
 				PickConsole();
 			}
 			Tip("Open the console (~), click an NPC, close the console, then press this.");
+
+			NearbyList();
+
+			bool autoRefresh = GetAutoRefresh();
+			if (Checkbox("Auto refresh skins", &autoRefresh)) {
+				SetAutoRefresh(autoRefresh);
+			}
+			Tip("Every 1.5 s, and right after clothes changes and OStim scene events, the mod checks the characters it "
+				"changed (this session, Keep or an assigned preset) and puts their skin back when the game rebuilt it.");
 
 			const auto target = GetTarget();
 			if (target.id == 0) {
@@ -161,6 +308,15 @@ namespace FMST::UI
 										 "Below 1 darker, above 1 lighter. 0 is the darkest the skin texture allows.");
 			changed |= ColorRow("Skin colour", "##color", v.color,
 				"Multiplies the skin colour. White = unchanged. Try a dark warm or cool tint.");
+			if (PaletteSection(v)) {
+				changed = true;
+			}
+			changed |= Slider("Opacity (how much the new colour shows)", "##opacity", &v.opacity, 0.0f, 1.0f,
+				"1 = the full new skin colour. Lower it to let the original skin show through, 0 = original. "
+				"Works on skin tone and colour (and contrast/saturation in texture mode), for body and face.");
+			changed |= Checkbox("Include schlong / genitals (futa)", &v.genitals);
+			Tip("Also recolour schlong / genital meshes (SOS, TNG, SPS ...), so they match the body. "
+				"Found by mesh, node or texture names. Works best in Texture mode; in Shader mode only meshes with the skin shader change colour.");
 			if (v.mode == kTextureMode) {
 				changed |= Slider("Contrast", "##contrast", &v.contrast, 0.2f, 3.0f,
 					"Above 1 makes the dark parts deeper while light parts stay. Below 1 makes the skin flatter.");
@@ -173,6 +329,10 @@ namespace FMST::UI
 				changed |= Checkbox("Match face to body (auto)", &v.autoMatch);
 				Tip("Measures the body and the face as the game draws them and evens out the face colour, "
 					"so there is no visible line at the neck. Makeup stays.");
+				changed |= Checkbox("Recolour makeup too (NPCs)", &v.recolorMakeup);
+				Tip("Off: the face makeup (FaceGen tint: lipstick, eyeshadow, blush) keeps its own colours. "
+					"On: its colours shift with the skin colour and saturation; its brightness stays. "
+					"Only for NPCs: the player's makeup is made in game.");
 				if (v.autoMatch) {
 					changed |= Slider("Match strength", "##matchstrength", &v.matchStrength, 0.0f, 1.0f,
 						"1 = full match. Lower it if the face loses too much of its own look.");
@@ -188,14 +348,17 @@ namespace FMST::UI
 				"Only the face. White = the same as the body.");
 
 			SeparatorText("Light on the skin");
-			changed |= Slider("Warmth (glow through skin)", "##warmth", &v.warmth, 0.0f, 2.0f,
-				"The warm soft light that makes very dark skin look brown. Lower it for deep black skin.");
+			changed |= Slider("Subsurface (warm glow through skin)", "##warmth", &v.warmth, 0.0f, 2.0f,
+				"How much light glows through the skin (subsurface scattering). It makes very dark skin look brown: "
+				"lower it for deep black skin. Shader effects like Advanced Skin add their own on top.");
 			changed |= Slider("Rim light", "##rim", &v.rim, 0.0f, 2.0f,
 				"The light edge around the body. Lower it for a deeper, darker look.");
 			changed |= Slider("Gloss", "##gloss", &v.gloss, 0.0f, 3.0f,
 				"Shine on the skin. Lower is more matte, higher is more oily.");
 			changed |= ColorRow("Gloss colour", "##glosscolor", v.glossColor,
 				"Colour of the shine. White = unchanged.");
+			changed |= Slider("Shine size", "##shinesize", &v.shineSize, 0.25f, 3.0f,
+				"Size of the shine spot (reflection of lights). Above 1 bigger and softer, below 1 smaller and sharper.");
 
 			SeparatorText("Presets");
 			if (PresetSection(v)) {
@@ -210,17 +373,38 @@ namespace FMST::UI
 			}
 
 			Separator();
-			if (Button("Apply")) {
+			if (Button("Apply all")) {
 				Tex::ClearError();
-				Apply();
+				Apply(kAllParts);
 			}
+			Tip("Change body and face.");
 			SameLine();
-			if (Button("Reset to original")) {
+			if (Button("Apply body")) {
+				Tex::ClearError();
+				Apply(kBody);
+			}
+			Tip("Change only the body (also hands and feet). Run it again if the body lost its colour.");
+			SameLine();
+			if (Button("Apply face")) {
+				Tex::ClearError();
+				Apply(kFace);
+			}
+			Tip("Change only the head. Run it again if the face did not follow.");
+			SameLine();
+			if (Button("Reset")) {
 				Reset();
 			}
+			Tip("Original skin back, and this character is no longer remembered.");
+
+			if (Checkbox("Keep (remember in this save)", &v.keep)) {
+				SetValues(target.id, v);
+			}
+			Tip("Stores the settings of this character in your save (SKSE co-save). They come back after loading the save, "
+				"a cell change or new armor. Game files are not changed.");
 			SameLine();
 			Checkbox("Live preview", &g_live);
 			Tip("Apply while you move a slider. In texture mode the skin follows a moment later.");
+			TextColored(kGrey, "Changed now: body %s, face %s", v.body ? "on" : "off", v.face ? "on" : "off");
 
 			Separator();
 			TextWrapped("%s", Status().c_str());

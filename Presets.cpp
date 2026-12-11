@@ -66,6 +66,7 @@ namespace FMST::Presets
 				{ "faceColorG", &v.faceColor[1], nullptr, nullptr, 0.0f, 2.0f },
 				{ "faceColorB", &v.faceColor[2], nullptr, nullptr, 0.0f, 2.0f },
 				{ "faceFollows", nullptr, &v.faceFollows },
+				{ "genitals", nullptr, &v.genitals },
 				{ "autoMatch", nullptr, &v.autoMatch },
 				{ "matchStrength", &v.matchStrength, nullptr, nullptr, 0.0f, 1.0f },
 				{ "warmth", &v.warmth, nullptr, nullptr, 0.0f, 2.0f },
@@ -74,6 +75,9 @@ namespace FMST::Presets
 				{ "glossColorR", &v.glossColor[0], nullptr, nullptr, 0.0f, 2.0f },
 				{ "glossColorG", &v.glossColor[1], nullptr, nullptr, 0.0f, 2.0f },
 				{ "glossColorB", &v.glossColor[2], nullptr, nullptr, 0.0f, 2.0f },
+				{ "opacity", &v.opacity, nullptr, nullptr, 0.0f, 1.0f },
+				{ "shineSize", &v.shineSize, nullptr, nullptr, 0.1f, 4.0f },
+				{ "recolorMakeup", nullptr, &v.recolorMakeup },
 			};
 		}
 	}

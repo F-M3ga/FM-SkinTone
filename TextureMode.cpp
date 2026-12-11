@@ -35,6 +35,7 @@ namespace FMST::Tex
 			std::uint32_t generation{ 0 };
 			RE::NiPointer<RE::BSLightingShaderProperty> owner;  // keeps the property alive while we work
 			RE::BSShaderMaterial* ours{ nullptr };
+			bool faceTint{ false };  // shown as the FaceGen tint texture, not the diffuse
 		};
 		std::array<Slot, kSlots> g_slots;
 		int g_initState{ 0 };  // 0 not tried, 1 ready, -1 failed
@@ -134,6 +135,7 @@ namespace FMST::Tex
 			std::array<float, 256> luma{};
 			float sat{ 1.0f };
 			float col[3]{ 1, 1, 1 };
+			float mix{ 1.0f };
 
 			explicit Curve(const Params& a_p)
 			{
@@ -146,6 +148,7 @@ namespace FMST::Tex
 				for (int c = 0; c < 3; ++c) {
 					col[c] = std::clamp(a_p.color[c], 0.0f, 8.0f);
 				}
+				mix = std::clamp(a_p.opacity, 0.0f, 1.0f);
 			}
 
 			void Apply(const std::uint8_t* a_in, float a_out[3]) const
@@ -164,6 +167,11 @@ namespace FMST::Tex
 				a_out[0] = std::clamp(nl * cr * col[0], 0.0f, 1.0f);
 				a_out[1] = std::clamp(nl * cg * col[1], 0.0f, 1.0f);
 				a_out[2] = std::clamp(nl * cb * col[2], 0.0f, 1.0f);
+				if (mix < 1.0f) {  // let the original texture show through
+					a_out[0] = r + (a_out[0] - r) * mix;
+					a_out[1] = g + (a_out[1] - g) * mix;
+					a_out[2] = b + (a_out[2] - b) * mix;
+				}
 			}
 		};
 
@@ -234,6 +242,10 @@ namespace FMST::Tex
 			const Match& a_m, const std::array<float, 3>& a_target)
 		{
 			const Curve curve(a_faceParams);
+			std::optional<Curve> tintCurve;
+			if (a_m.tintRecolored) {
+				tintCurve.emplace(a_m.tintParams);
+			}
 			std::vector<std::array<float, 6>> pts;  // texture r,g,b + tint r,g,b
 			pts.reserve(kGrid * kGrid);
 			float px[3];
@@ -249,9 +261,17 @@ namespace FMST::Tex
 					std::array<float, 6> p{ px[0], px[1], px[2], a_m.faceTintFallback[0], a_m.faceTintFallback[1], a_m.faceTintFallback[2] };
 					if (a_tint) {
 						const auto* t = PixelAt(*a_tint, u, v);
-						p[3] = t[0] / 255.0f;
-						p[4] = t[1] / 255.0f;
-						p[5] = t[2] / 255.0f;
+						if (tintCurve) {
+							float tc[3];
+							tintCurve->Apply(t, tc);  // the recoloured makeup is what the shader will use
+							p[3] = tc[0];
+							p[4] = tc[1];
+							p[5] = tc[2];
+						} else {
+							p[3] = t[0] / 255.0f;
+							p[4] = t[1] / 255.0f;
+							p[5] = t[2] / 255.0f;
+						}
 					}
 					pts.push_back(p);
 				}
@@ -321,7 +341,12 @@ namespace FMST::Tex
 				s.ourSrv = srv;
 
 				if (s.owner && s.owner->material == s.ours) {
-					static_cast<RE::BSLightingShaderMaterialBase*>(s.ours)->diffuseTexture = s.tex;
+					auto mat = static_cast<RE::BSLightingShaderMaterialBase*>(s.ours);
+					if (!s.faceTint) {
+						mat->diffuseTexture = s.tex;
+					} else if (mat->GetFeature() == RE::BSShaderMaterial::Feature::kFaceGen) {
+						static_cast<RE::BSLightingShaderMaterialFacegen*>(mat)->tintTexture = s.tex;
+					}
 				}
 			});
 		}
@@ -476,7 +501,7 @@ namespace FMST::Tex
 	}
 
 	bool Request(RE::BSLightingShaderProperty* a_lsp, RE::BSShaderMaterial* a_ours, const std::string& a_path,
-		const Params& a_params, const Match& a_match, int& a_slot)
+		const Params& a_params, const Match& a_match, int& a_slot, bool a_faceTint)
 	{
 		if (!EnsureInit()) {
 			return false;
@@ -503,6 +528,7 @@ namespace FMST::Tex
 		s.used = true;
 		s.owner.reset(a_lsp);
 		s.ours = a_ours;
+		s.faceTint = a_faceTint;
 		++s.generation;
 
 		Job job;
@@ -541,6 +567,7 @@ namespace FMST::Tex
 		s.used = false;
 		s.owner.reset();
 		s.ours = nullptr;
+		s.faceTint = false;
 		if (s.tex && s.tex->rendererTexture) {
 			auto rt = s.tex->rendererTexture;
 			rt->texture = s.placeholderRes;
