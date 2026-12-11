@@ -1,20 +1,25 @@
--- FM-SkinTone - make one character's skin darker or lighter, for this session only
+-- FM-SkinTone - change one character's skin while you play (shader mode and texture mode)
 includes("lib/commonlibsse-ng")
 
 set_project("FM-SkinTone")
-set_version("0.1.0")
+set_version("0.3.0")
 set_license("MIT")
 set_languages("c++23")
 
 add_rules("mode.debug", "mode.releasedbg")
 
+-- DirectXTex: decode, recolour and upload the skin textures in texture mode
+add_requires("directxtex", { configs = { dx12 = false } })
+
 target("FM-SkinTone")
     add_rules("commonlibsse-ng.plugin", {
         name = "FM-SkinTone",
         author = "F-M3ga",
-        description = "Darken or lighten the skin of the player or one selected NPC, without touching textures. Nothing is saved."
+        description = "Darken, lighten or recolour the skin of the player or one selected NPC while you play. Nothing is saved to the game."
     })
 
+    add_packages("directxtex")
+    add_syslinks("d3d11", "dxgi", "ole32")
     add_defines("NOMINMAX", "WIN32_LEAN_AND_MEAN", "_SILENCE_ALL_CXX17_DEPRECATION_WARNINGS")
     add_files("*.cpp")
     add_headerfiles("*.h")

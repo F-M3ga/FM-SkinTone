@@ -1,0 +1,54 @@
+#pragma once
+
+// Texture mode: a recoloured copy of a skin's diffuse texture, made at run time.
+// The original texture file is read (loose or from a BSA), decoded and recoloured on a worker
+// thread, then uploaded as a new GPU texture. Nothing is written to disk.
+// The copy is shown through one of the placeholder textures that ship with the mod
+// (textures\FM-SkinTone\slotNN.dds), so the game handles it like any other texture.
+namespace FMST::Tex
+{
+	struct Params
+	{
+		float tone{ 1.0f };        // brightness: 0 = black, 1 = unchanged, 2 = twice as bright
+		float contrast{ 1.0f };    // >1 deepens dark parts, <1 lifts them
+		float saturation{ 1.0f };  // 0 = grey, 1 = unchanged
+		float color[3]{ 1.0f, 1.0f, 1.0f };
+
+		bool operator==(const Params&) const = default;
+	};
+
+	// Face matching: the face texture is nudged per colour channel until the face, as the skin
+	// shader draws it, has the same average colour as the body.
+	struct Match
+	{
+		bool on{ false };
+		float strength{ 1.0f };            // 0 = off, 1 = full match
+		std::string bodyPath;              // the body's original diffuse
+		Params bodyParams;                 // how the body is recoloured
+		float bodyTint[3]{ 1, 1, 1 };      // the body's skin tint colour (shader constant)
+		std::string faceTintPath;          // the face's FaceGen tint texture, if it is a file
+		float faceTintFallback[3]{ 1, 1, 1 };  // used when there is no tint file (the player)
+
+		bool operator==(const Match&) const = default;
+	};
+
+	// main thread: (re)colour the diffuse texture of this property's material.
+	// a_slot: -1 takes a free slot; the slot index is written back.
+	// When the copy is ready the material's diffuse texture is swapped, but only if the property
+	// still shows a_ours (so nothing happens when the game rebuilt the character meanwhile).
+	bool Request(RE::BSLightingShaderProperty* a_lsp, RE::BSShaderMaterial* a_ours, const std::string& a_path,
+		const Params& a_params, const Match& a_match, int& a_slot);
+
+	// main thread: free a slot (the caller puts the original diffuse back)
+	void Release(int a_slot);
+
+	bool IsSlotTexture(RE::NiSourceTexture* a_tex);
+	int FreeSlots();
+	int Pending();
+	std::string LastError();
+	void ClearError();
+	void ClearCache();  // frees the decoded originals kept in memory
+
+	// "data\textures\x.dds", "textures/x.dds" or "x.dds" -> "textures\x.dds"
+	std::string NormalizePath(std::string a_path);
+}

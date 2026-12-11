@@ -1,0 +1,615 @@
+#include "TextureMode.h"
+
+#include <d3d11.h>
+#include <objbase.h>
+#include <DirectXTex.h>
+
+#include <array>
+#include <condition_variable>
+#include <list>
+#include <thread>
+
+namespace FMST::Tex
+{
+	namespace
+	{
+		constexpr int kSlots = 64;
+		constexpr std::size_t kCacheMax = 8;  // decoded originals kept in RAM (a 4K texture is 64 MB)
+		const DirectX::TEX_FILTER_FLAGS kFilter = DirectX::TEX_FILTER_LINEAR | DirectX::TEX_FILTER_FORCE_NON_WIC;
+
+		using File = std::shared_ptr<const std::vector<std::uint8_t>>;
+
+		// ---------------------------------------------------------------- slots (main thread)
+		struct Slot
+		{
+			RE::NiPointer<RE::NiSourceTexture> tex;  // placeholder texture object we show through
+			REX::W32::ID3D11Resource* placeholderRes{ nullptr };
+			REX::W32::ID3D11ShaderResourceView* placeholderSrv{ nullptr };
+			std::uint16_t placeholderW{ 4 };
+			std::uint16_t placeholderH{ 4 };
+			std::uint8_t placeholderMips{ 1 };
+			ID3D11Resource* ourRes{ nullptr };
+			ID3D11ShaderResourceView* ourSrv{ nullptr };
+
+			bool used{ false };
+			std::uint32_t generation{ 0 };
+			RE::NiPointer<RE::BSLightingShaderProperty> owner;  // keeps the property alive while we work
+			RE::BSShaderMaterial* ours{ nullptr };
+		};
+		std::array<Slot, kSlots> g_slots;
+		int g_initState{ 0 };  // 0 not tried, 1 ready, -1 failed
+
+		std::mutex g_errLock;
+		std::string g_lastError;
+
+		void SetError(std::string a_text)
+		{
+			logger::warn("{}", a_text);
+			std::lock_guard lock(g_errLock);
+			g_lastError = std::move(a_text);
+		}
+
+		// ---------------------------------------------------------------- worker
+		struct Job
+		{
+			int slot{ -1 };
+			std::uint32_t generation{ 0 };
+			std::string path;
+			File file;
+			Params params;
+			Match match;
+			File bodyFile;
+			File tintFile;
+		};
+
+		std::mutex g_jobLock;
+		std::condition_variable_any g_jobCv;
+		std::map<int, Job> g_jobs;  // one waiting job per slot: a newer one replaces an older one
+		std::atomic<int> g_busy{ 0 };
+		std::jthread* g_worker{ nullptr };  // never deleted: no join while the game shuts down
+
+		// decoded originals, RGBA8, mip 0 (worker thread only)
+		struct Decoded
+		{
+			std::string path;
+			std::shared_ptr<DirectX::ScratchImage> image;
+		};
+		std::list<Decoded> g_cache;
+		std::atomic<bool> g_clearCache{ false };
+
+		// raw file bytes (main thread only), so slider moves do not read the files again
+		std::map<std::string, File> g_files;
+
+		std::shared_ptr<DirectX::ScratchImage> Decode(const std::string& a_path, const File& a_file)
+		{
+			for (auto it = g_cache.begin(); it != g_cache.end(); ++it) {
+				if (it->path == a_path) {
+					g_cache.splice(g_cache.begin(), g_cache, it);
+					return it->image;
+				}
+			}
+			if (!a_file) {
+				return nullptr;
+			}
+
+			DirectX::TexMetadata meta{};
+			DirectX::ScratchImage loaded;
+			if (FAILED(DirectX::LoadFromDDSMemory(a_file->data(), a_file->size(), DirectX::DDS_FLAGS_NONE, &meta, loaded))) {
+				SetError("Could not read " + a_path + " (not a DDS texture?)");
+				return nullptr;
+			}
+			if (meta.dimension != DirectX::TEX_DIMENSION_TEXTURE2D || meta.arraySize != 1 || meta.IsCubemap()) {
+				SetError("Skipped " + a_path + ": not a plain 2D texture");
+				return nullptr;
+			}
+
+			const DXGI_FORMAT target = DirectX::IsSRGB(meta.format) ? DXGI_FORMAT_R8G8B8A8_UNORM_SRGB : DXGI_FORMAT_R8G8B8A8_UNORM;
+			auto out = std::make_shared<DirectX::ScratchImage>();
+			const DirectX::Image* src = loaded.GetImage(0, 0, 0);
+			HRESULT hr = S_OK;
+			if (DirectX::IsCompressed(meta.format)) {
+				hr = DirectX::Decompress(*src, target, *out);
+			} else if (meta.format != target) {
+				hr = DirectX::Convert(*src, target, kFilter, DirectX::TEX_THRESHOLD_DEFAULT, *out);
+			} else {
+				hr = out->InitializeFromImage(*src);
+			}
+			if (FAILED(hr)) {
+				SetError("Could not decode " + a_path);
+				return nullptr;
+			}
+
+			g_cache.push_front({ a_path, out });
+			while (g_cache.size() > kCacheMax) {
+				g_cache.pop_back();
+			}
+			return out;
+		}
+
+		// ---------------------------------------------------------------- colour maths
+		// Keeps the skin's detail (each pixel's colour relative to its brightness) and moves the
+		// brightness itself, so dark skin stays detailed instead of turning into a flat colour.
+		struct Curve
+		{
+			std::array<float, 256> luma{};
+			float sat{ 1.0f };
+			float col[3]{ 1, 1, 1 };
+
+			explicit Curve(const Params& a_p)
+			{
+				const float tone = std::clamp(a_p.tone, 0.0f, 3.0f);
+				const float contrast = std::clamp(a_p.contrast, 0.2f, 4.0f);
+				for (int i = 0; i < 256; ++i) {
+					luma[i] = std::pow(i / 255.0f, contrast) * tone;
+				}
+				sat = std::clamp(a_p.saturation, 0.0f, 3.0f);
+				for (int c = 0; c < 3; ++c) {
+					col[c] = std::clamp(a_p.color[c], 0.0f, 8.0f);
+				}
+			}
+
+			void Apply(const std::uint8_t* a_in, float a_out[3]) const
+			{
+				const float r = a_in[0] / 255.0f;
+				const float g = a_in[1] / 255.0f;
+				const float b = a_in[2] / 255.0f;
+				const float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+				const float nl = luma[std::min(255, static_cast<int>(l * 255.0f + 0.5f))];
+				float cr = 1.0f, cg = 1.0f, cb = 1.0f;
+				if (l > 0.0005f) {
+					cr = 1.0f + (r / l - 1.0f) * sat;
+					cg = 1.0f + (g / l - 1.0f) * sat;
+					cb = 1.0f + (b / l - 1.0f) * sat;
+				}
+				a_out[0] = std::clamp(nl * cr * col[0], 0.0f, 1.0f);
+				a_out[1] = std::clamp(nl * cg * col[1], 0.0f, 1.0f);
+				a_out[2] = std::clamp(nl * cb * col[2], 0.0f, 1.0f);
+			}
+		};
+
+		void Recolour(const DirectX::Image& a_src, DirectX::ScratchImage& a_dst, const Params& a_p)
+		{
+			if (FAILED(a_dst.Initialize2D(a_src.format, a_src.width, a_src.height, 1, 1))) {
+				throw std::runtime_error("out of memory");
+			}
+			const DirectX::Image* dst = a_dst.GetImage(0, 0, 0);
+			const Curve curve(a_p);
+			float px[3];
+			for (std::size_t y = 0; y < a_src.height; ++y) {
+				const std::uint8_t* in = a_src.pixels + y * a_src.rowPitch;
+				std::uint8_t* out = dst->pixels + y * dst->rowPitch;
+				for (std::size_t x = 0; x < a_src.width; ++x, in += 4, out += 4) {
+					curve.Apply(in, px);
+					out[0] = static_cast<std::uint8_t>(px[0] * 255.0f + 0.5f);
+					out[1] = static_cast<std::uint8_t>(px[1] * 255.0f + 0.5f);
+					out[2] = static_cast<std::uint8_t>(px[2] * 255.0f + 0.5f);
+					out[3] = in[3];
+				}
+			}
+		}
+
+		// how the skin shader mixes a texture colour b with the tint colour t (vanilla Lighting.hlsl)
+		float Skin(float a_b, float a_t)
+		{
+			return a_b * a_b + 2.0f * a_t * a_b * (1.0f - a_b);
+		}
+
+		const std::uint8_t* PixelAt(const DirectX::Image& a_img, float a_u, float a_v)
+		{
+			const auto x = std::min(a_img.width - 1, static_cast<std::size_t>(a_u * a_img.width));
+			const auto y = std::min(a_img.height - 1, static_cast<std::size_t>(a_v * a_img.height));
+			return a_img.pixels + y * a_img.rowPitch + x * 4;
+		}
+
+		constexpr int kGrid = 96;  // sample points per side when measuring average colours
+
+		// average skin colour of the body as the shader draws it, after our recolour
+		std::optional<std::array<float, 3>> BodyAverage(const DirectX::Image& a_body, const Match& a_m)
+		{
+			const Curve curve(a_m.bodyParams);
+			double sum[3]{};
+			int n = 0;
+			float px[3];
+			for (int j = 0; j < kGrid; ++j) {
+				for (int i = 0; i < kGrid; ++i) {
+					const auto* in = PixelAt(a_body, (i + 0.5f) / kGrid, (j + 0.5f) / kGrid);
+					if (in[0] + in[1] + in[2] < 15) {
+						continue;  // empty texture area
+					}
+					curve.Apply(in, px);
+					for (int c = 0; c < 3; ++c) {
+						sum[c] += Skin(px[c], a_m.bodyTint[c]);
+					}
+					++n;
+				}
+			}
+			if (n < 16) {
+				return std::nullopt;
+			}
+			return std::array<float, 3>{ float(sum[0] / n), float(sum[1] / n), float(sum[2] / n) };
+		}
+
+		// per channel: the multiplier for the face texture that gives the face the body's average
+		std::array<float, 3> FaceCorrection(const DirectX::Image& a_face, const DirectX::Image* a_tint, const Params& a_faceParams,
+			const Match& a_m, const std::array<float, 3>& a_target)
+		{
+			const Curve curve(a_faceParams);
+			std::vector<std::array<float, 6>> pts;  // texture r,g,b + tint r,g,b
+			pts.reserve(kGrid * kGrid);
+			float px[3];
+			for (int j = 0; j < kGrid; ++j) {
+				for (int i = 0; i < kGrid; ++i) {
+					const float u = (i + 0.5f) / kGrid;
+					const float v = (j + 0.5f) / kGrid;
+					const auto* in = PixelAt(a_face, u, v);
+					if (in[0] + in[1] + in[2] < 15) {
+						continue;
+					}
+					curve.Apply(in, px);
+					std::array<float, 6> p{ px[0], px[1], px[2], a_m.faceTintFallback[0], a_m.faceTintFallback[1], a_m.faceTintFallback[2] };
+					if (a_tint) {
+						const auto* t = PixelAt(*a_tint, u, v);
+						p[3] = t[0] / 255.0f;
+						p[4] = t[1] / 255.0f;
+						p[5] = t[2] / 255.0f;
+					}
+					pts.push_back(p);
+				}
+			}
+			std::array<float, 3> k{ 1, 1, 1 };
+			if (pts.size() < 16) {
+				return k;
+			}
+			for (int c = 0; c < 3; ++c) {
+				auto mean = [&](float a_k) {
+					double s = 0;
+					for (auto& p : pts) {
+						s += Skin(std::min(1.0f, p[c] * a_k), p[3 + c]);
+					}
+					return s / pts.size();
+				};
+				// the shader result only grows with brightness, so halving the range works
+				float lo = std::log(0.2f), hi = std::log(5.0f);
+				for (int it = 0; it < 20; ++it) {
+					const float mid = 0.5f * (lo + hi);
+					(mean(std::exp(mid)) < a_target[c] ? lo : hi) = mid;
+				}
+				const float full = std::exp(0.5f * (lo + hi));
+				k[c] = std::pow(full, std::clamp(a_m.strength, 0.0f, 1.0f));
+			}
+			return k;
+		}
+
+		// game thread: make the GPU texture and show it through the slot
+		void Finish(int a_slot, std::uint32_t a_generation, std::shared_ptr<DirectX::ScratchImage> a_mips, std::string a_path)
+		{
+			auto task = SKSE::GetTaskInterface();
+			if (!task) {
+				return;
+			}
+			task->AddTask([a_slot, a_generation, mips = std::move(a_mips), path = std::move(a_path)]() {
+				auto& s = g_slots[a_slot];
+				if (!s.used || s.generation != a_generation || !s.tex || !s.tex->rendererTexture) {
+					return;  // a newer request or a release came first
+				}
+				auto device = reinterpret_cast<ID3D11Device*>(RE::BSGraphics::Renderer::GetDevice());
+				if (!device) {
+					return;
+				}
+				ID3D11ShaderResourceView* srv = nullptr;
+				if (FAILED(DirectX::CreateShaderResourceView(device, mips->GetImages(), mips->GetImageCount(), mips->GetMetadata(), &srv)) || !srv) {
+					SetError("The GPU texture could not be made for " + path + " (out of video memory?)");
+					return;
+				}
+				ID3D11Resource* res = nullptr;
+				srv->GetResource(&res);  // adds a reference that the slot keeps
+
+				const auto& m = mips->GetMetadata();
+				auto rt = s.tex->rendererTexture;
+				rt->texture = reinterpret_cast<REX::W32::ID3D11Resource*>(res);
+				rt->resourceView = reinterpret_cast<REX::W32::ID3D11ShaderResourceView*>(srv);
+				rt->width = static_cast<std::uint16_t>(m.width);
+				rt->height = static_cast<std::uint16_t>(m.height);
+				rt->mips = static_cast<std::uint8_t>(m.mipLevels);
+				if (s.ourSrv) {
+					s.ourSrv->Release();
+				}
+				if (s.ourRes) {
+					s.ourRes->Release();
+				}
+				s.ourRes = res;
+				s.ourSrv = srv;
+
+				if (s.owner && s.owner->material == s.ours) {
+					static_cast<RE::BSLightingShaderMaterialBase*>(s.ours)->diffuseTexture = s.tex;
+				}
+			});
+		}
+
+		void Process(const Job& a_job)
+		{
+			if (g_clearCache.exchange(false)) {
+				g_cache.clear();
+			}
+			auto decoded = Decode(a_job.path, a_job.file);
+			if (!decoded) {
+				return;
+			}
+			const DirectX::Image* src = decoded->GetImage(0, 0, 0);
+
+			Params params = a_job.params;
+			if (a_job.match.on && a_job.match.strength > 0.0f) {
+				auto body = Decode(a_job.match.bodyPath, a_job.bodyFile);
+				auto tint = a_job.match.faceTintPath.empty() ? nullptr : Decode(a_job.match.faceTintPath, a_job.tintFile);
+				// the face texture may have been pushed out of the cache by the two above
+				decoded = Decode(a_job.path, a_job.file);
+				if (!decoded) {
+					return;
+				}
+				src = decoded->GetImage(0, 0, 0);
+				if (body) {
+					if (auto target = BodyAverage(*body->GetImage(0, 0, 0), a_job.match)) {
+						const auto k = FaceCorrection(*src, tint ? tint->GetImage(0, 0, 0) : nullptr, params, a_job.match, *target);
+						for (int c = 0; c < 3; ++c) {
+							params.color[c] *= k[c];
+						}
+						logger::info("Face match {}: x {:.2f} {:.2f} {:.2f}{}", a_job.path, k[0], k[1], k[2], tint ? "" : " (no tint file)");
+					}
+				}
+			}
+
+			DirectX::ScratchImage coloured;
+			Recolour(*src, coloured, params);
+
+			auto mips = std::make_shared<DirectX::ScratchImage>();
+			if (FAILED(DirectX::GenerateMipMaps(*coloured.GetImage(0, 0, 0), kFilter, 0, *mips))) {
+				SetError("Could not make mipmaps for " + a_job.path);
+				return;
+			}
+			Finish(a_job.slot, a_job.generation, std::move(mips), a_job.path);
+		}
+
+		void WorkerLoop(std::stop_token a_stop)
+		{
+			const bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
+			while (!a_stop.stop_requested()) {
+				Job job;
+				{
+					std::unique_lock lock(g_jobLock);
+					if (!g_jobCv.wait(lock, a_stop, [] { return !g_jobs.empty(); })) {
+						break;
+					}
+					auto it = g_jobs.begin();
+					job = std::move(it->second);
+					g_jobs.erase(it);
+					++g_busy;
+				}
+				try {
+					Process(job);
+				} catch (const std::exception& e) {
+					SetError(std::string("Texture worker: ") + e.what());
+				} catch (...) {
+					SetError("Texture worker: unknown error");
+				}
+				--g_busy;
+			}
+			if (com) {
+				CoUninitialize();
+			}
+		}
+
+		File ReadFile(const std::string& a_path)
+		{
+			if (a_path.empty()) {
+				return nullptr;
+			}
+			if (auto it = g_files.find(a_path); it != g_files.end()) {
+				return it->second;
+			}
+			RE::BSResourceNiBinaryStream stream(a_path);
+			if (!stream.good() || !stream.stream.get()) {
+				return nullptr;
+			}
+			const std::uint32_t size = stream.stream->totalSize;
+			if (size < 128 || size > 512u * 1024u * 1024u) {
+				return nullptr;
+			}
+			auto data = std::make_shared<std::vector<std::uint8_t>>(size);
+			if (!stream.read(reinterpret_cast<char*>(data->data()), size)) {
+				return nullptr;
+			}
+			if (g_files.size() > 24) {
+				g_files.clear();
+			}
+			g_files[a_path] = data;
+			return data;
+		}
+
+		bool EnsureInit()
+		{
+			if (g_initState != 0) {
+				return g_initState > 0;
+			}
+			int ok = 0;
+			for (int i = 0; i < kSlots; ++i) {
+				const auto path = std::format("textures\\FM-SkinTone\\slot{:02}.dds", i);
+				RE::NiPointer<RE::NiTexture> tex;
+				RE::BSShaderManager::GetTexture(path.c_str(), true, tex, false);
+				auto src = netimmerse_cast<RE::NiSourceTexture*>(tex.get());
+				if (!src || !src->rendererTexture || !src->rendererTexture->resourceView) {
+					continue;
+				}
+				auto& s = g_slots[i];
+				s.tex.reset(src);
+				s.placeholderRes = src->rendererTexture->texture;
+				s.placeholderSrv = src->rendererTexture->resourceView;
+				s.placeholderW = src->rendererTexture->width;
+				s.placeholderH = src->rendererTexture->height;
+				s.placeholderMips = src->rendererTexture->mips;
+				++ok;
+			}
+			logger::info("Texture mode: {} of {} slots ready", ok, kSlots);
+			if (ok == 0) {
+				g_initState = -1;
+				SetError("Texture mode is off: the slot textures (textures\\FM-SkinTone\\slot00.dds ...) were not found. Is the whole mod installed?");
+				return false;
+			}
+			g_initState = 1;
+			g_worker = new std::jthread(WorkerLoop);
+			return true;
+		}
+	}
+
+	std::string NormalizePath(std::string a_path)
+	{
+		std::ranges::replace(a_path, '/', '\\');
+		std::string lower = a_path;
+		std::ranges::transform(lower, lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+		if (lower.starts_with("data\\")) {
+			a_path.erase(0, 5);
+			lower.erase(0, 5);
+		}
+		if (!lower.starts_with("textures\\")) {
+			a_path = "textures\\" + a_path;
+		}
+		return a_path;
+	}
+
+	bool Request(RE::BSLightingShaderProperty* a_lsp, RE::BSShaderMaterial* a_ours, const std::string& a_path,
+		const Params& a_params, const Match& a_match, int& a_slot)
+	{
+		if (!EnsureInit()) {
+			return false;
+		}
+		auto file = ReadFile(a_path);
+		if (!file) {
+			SetError("Could not open " + a_path);
+			return false;
+		}
+		if (a_slot < 0) {
+			for (int i = 0; i < kSlots; ++i) {
+				if (!g_slots[i].used && g_slots[i].tex) {
+					a_slot = i;
+					break;
+				}
+			}
+			if (a_slot < 0) {
+				SetError("All texture slots are in use. Reset a character first.");
+				return false;
+			}
+		}
+
+		auto& s = g_slots[a_slot];
+		s.used = true;
+		s.owner.reset(a_lsp);
+		s.ours = a_ours;
+		++s.generation;
+
+		Job job;
+		job.slot = a_slot;
+		job.generation = s.generation;
+		job.path = a_path;
+		job.file = std::move(file);
+		job.params = a_params;
+		job.match = a_match;
+		if (a_match.on) {
+			job.bodyFile = ReadFile(a_match.bodyPath);
+			job.tintFile = ReadFile(a_match.faceTintPath);
+			if (!job.tintFile) {
+				job.match.faceTintPath.clear();
+			}
+		}
+		{
+			std::lock_guard lock(g_jobLock);
+			g_jobs[a_slot] = std::move(job);
+		}
+		g_jobCv.notify_one();
+		return true;
+	}
+
+	void Release(int a_slot)
+	{
+		if (a_slot < 0 || a_slot >= kSlots) {
+			return;
+		}
+		{
+			std::lock_guard lock(g_jobLock);
+			g_jobs.erase(a_slot);
+		}
+		auto& s = g_slots[a_slot];
+		++s.generation;  // drop work that is still on its way
+		s.used = false;
+		s.owner.reset();
+		s.ours = nullptr;
+		if (s.tex && s.tex->rendererTexture) {
+			auto rt = s.tex->rendererTexture;
+			rt->texture = s.placeholderRes;
+			rt->resourceView = s.placeholderSrv;
+			rt->width = s.placeholderW;
+			rt->height = s.placeholderH;
+			rt->mips = s.placeholderMips;
+		}
+		if (s.ourSrv) {
+			s.ourSrv->Release();
+			s.ourSrv = nullptr;
+		}
+		if (s.ourRes) {
+			s.ourRes->Release();
+			s.ourRes = nullptr;
+		}
+	}
+
+	bool IsSlotTexture(RE::NiSourceTexture* a_tex)
+	{
+		if (!a_tex) {
+			return false;
+		}
+		for (auto& s : g_slots) {
+			if (s.tex.get() == a_tex) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	int FreeSlots()
+	{
+		if (g_initState < 0) {
+			return 0;
+		}
+		if (g_initState == 0) {
+			return kSlots;
+		}
+		int n = 0;
+		for (auto& s : g_slots) {
+			if (s.tex && !s.used) {
+				++n;
+			}
+		}
+		return n;
+	}
+
+	int Pending()
+	{
+		std::lock_guard lock(g_jobLock);
+		return static_cast<int>(g_jobs.size()) + g_busy.load();
+	}
+
+	std::string LastError()
+	{
+		std::lock_guard lock(g_errLock);
+		return g_lastError;
+	}
+
+	void ClearError()
+	{
+		std::lock_guard lock(g_errLock);
+		g_lastError.clear();
+	}
+
+	void ClearCache()
+	{
+		g_clearCache = true;
+		g_files.clear();
+	}
+}
