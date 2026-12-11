@@ -1,0 +1,40 @@
+#include "UI.h"
+
+namespace
+{
+	void SetupLog()
+	{
+		auto dir = logger::log_directory();
+		if (!dir) {
+			return;
+		}
+		auto path = *dir / "FM-SkinTone.log";
+		auto sink = std::make_shared<spdlog::sinks::basic_file_sink_mt>(path.string(), true);
+		auto log = std::make_shared<spdlog::logger>("FM-SkinTone", std::move(sink));
+		log->set_level(spdlog::level::info);
+		log->flush_on(spdlog::level::info);
+		log->set_pattern("[%H:%M:%S.%e] [%l] %v");
+		spdlog::set_default_logger(std::move(log));
+	}
+
+	void OnMessage(SKSE::MessagingInterface::Message* a_msg)
+	{
+		if (a_msg->type == SKSE::MessagingInterface::kDataLoaded) {
+			FMST::UI::Register();
+		}
+	}
+}
+
+SKSE_PLUGIN_LOAD(const SKSE::LoadInterface* a_skse)
+{
+	SKSE::Init(a_skse);
+	SetupLog();
+	logger::info("FM-SkinTone {} loaded", SKSE::PluginDeclaration::GetSingleton()->GetVersion().string());
+
+	auto messaging = SKSE::GetMessagingInterface();
+	if (!messaging || !messaging->RegisterListener(OnMessage)) {
+		logger::error("Could not register the SKSE messaging listener");
+		return false;
+	}
+	return true;
+}
