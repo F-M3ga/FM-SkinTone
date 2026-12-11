@@ -1,0 +1,70 @@
+name: Build FM-SkinTone
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Get code
+        uses: actions/checkout@v4
+
+      - name: Get CommonLibSSE-NG
+        run: git clone --depth 1 --branch ng --recurse-submodules --shallow-submodules https://github.com/alandtse/CommonLibVR.git lib/commonlibsse-ng
+
+      - name: CommonLib version
+        id: clib
+        shell: pwsh
+        run: echo "sha=$(git -C lib/commonlibsse-ng rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+
+      - name: Restore cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            C:\Users\runneradmin\AppData\Local\.xmake\packages
+            build\.build_cache
+          key: fmskintone-${{ steps.clib.outputs.sha }}-${{ hashFiles('xmake.lua') }}
+          restore-keys: |
+            fmskintone-${{ steps.clib.outputs.sha }}-
+            fmskintone-
+
+      - name: Install xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Configure
+        run: xmake f -m releasedbg --ccache=y -y
+
+      - name: Build
+        run: xmake -y -v
+
+      - name: Save cache
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            C:\Users\runneradmin\AppData\Local\.xmake\packages
+            build\.build_cache
+          key: fmskintone-${{ steps.clib.outputs.sha }}-${{ hashFiles('xmake.lua') }}-${{ github.run_id }}
+
+      - name: Make mod folder
+        shell: pwsh
+        run: |
+          $root = "package/SKSE/Plugins"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $dll = Get-ChildItem -Recurse -Path build -Filter FM-SkinTone.dll | Select-Object -First 1
+          if (-not $dll) { throw "FM-SkinTone.dll not found" }
+          Copy-Item $dll.FullName $root/
+          $pdb = Get-ChildItem -Recurse -Path build -Filter FM-SkinTone.pdb | Select-Object -First 1
+          if ($pdb) { Copy-Item $pdb.FullName $root/ }
+          Copy-Item README.md package/FM-SkinTone_README.md
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: FM-SkinTone
+          path: package/
