@@ -288,7 +288,9 @@ namespace FMST
 		}
 
 		// Our own copy of a material, so characters that share it keep theirs.
-		// Copies are never freed on purpose: the engine may keep using them, and they are tiny.
+		// Careful: SetMaterial releases the material that was on the property. If nothing else holds
+		// it (our previous copy, a RaceMenu/NiOverride unique material) the engine frees it right here,
+		// so never keep a raw pointer to a property's material across a PutCopy / SetMaterial.
 		RE::BSShaderMaterial* PutCopy(RE::BSLightingShaderProperty* a_lsp, MatBase* a_mat)
 		{
 			auto copy = static_cast<MatBase*>(a_mat->Create());
@@ -536,18 +538,30 @@ namespace FMST
 			auto skins = FindSkins(a_actor, originals);
 			Prune(originals, skins);
 
-			// the body's original tint is what the face gets as well
-			MatTint* bodyTemplate = nullptr;
+			// the body's original tint is what the face gets as well.
+			// Keep the PROPERTY, not its material: the body loop below puts our copy on it with
+			// SetMaterial, and the engine frees the old material when nothing else uses it
+			// (always the case after a reset or a mode switch: then it is our earlier copy).
+			// A material pointer kept from here would point to freed memory (CTD in Create()).
+			RE::BSLightingShaderProperty* templateLsp = nullptr;
 			std::optional<RE::NiColor> bodyTint;
 			for (auto& s : skins) {
 				if (!s.isBody || s.genital || static_cast<MatBase*>(s.lsp->material)->GetFeature() != Feature::kFaceGenRGBTint) {
 					continue;
 				}
-				bodyTemplate = static_cast<MatTint*>(s.lsp->material);
+				templateLsp = s.lsp;
 				auto it = originals.find(s.lsp);
-				bodyTint = it != originals.end() ? it->second.tint : bodyTemplate->tintColor;
+				bodyTint = it != originals.end() ? it->second.tint : static_cast<MatTint*>(s.lsp->material)->tintColor;
 				break;
 			}
+			// the material the template property shows right now (ours after the body loop)
+			auto bodyTemplate = [&]() -> MatTint* {
+				if (!templateLsp || !templateLsp->material) {
+					return nullptr;
+				}
+				auto mat = static_cast<MatBase*>(templateLsp->material);
+				return mat->GetFeature() == Feature::kFaceGenRGBTint ? static_cast<MatTint*>(mat) : nullptr;
+			};
 			const RE::NiColor faceTint = bodyTint ? *bodyTint : NpcTint(a_actor);
 
 			int body = 0;
@@ -575,8 +589,9 @@ namespace FMST
 					}
 					if (it == originals.end()) {
 						Original orig = Capture(mat, true, faceTint);
-						if (a_values.faceFollows && bodyTemplate) {
-							if (!SwapFaceToTint(lsp, mat, bodyTemplate, orig)) {
+						auto tmpl = a_values.faceFollows ? bodyTemplate() : nullptr;
+						if (tmpl) {
+							if (!SwapFaceToTint(lsp, mat, tmpl, orig)) {
 								continue;
 							}
 						} else {

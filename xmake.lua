@@ -2,7 +2,7 @@
 includes("lib/commonlibsse-ng")
 
 set_project("FM-SkinTone")
-set_version("0.7.0")
+set_version("0.7.1")
 set_license("MIT")
 set_languages("c++23")
 
