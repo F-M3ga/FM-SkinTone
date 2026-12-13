@@ -19,6 +19,10 @@ namespace FMST::Tex
 		// becomes `target`; tone and color then only fine-tune on top of that (1 = exact)
 		bool exact{ false };
 		float target[3]{ 0.5f, 0.4f, 0.35f };
+		// the skin tint colour the skin shader mixes into this texture (the character's skin colour).
+		// Exact colour aims at what the shader draws, so the picked colour is what you see (before light).
+		// Below 0: aim at the texture itself.
+		float shaderTint[3]{ -1.0f, -1.0f, -1.0f };
 
 		float detail{ 0.0f };      // -1 smooth (blur) .. 1 sharp, after the recolour
 		float detailSize{ 1.0f };  // the size of the details it works on (1 = pores and small spots)

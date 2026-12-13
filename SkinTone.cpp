@@ -56,6 +56,14 @@ namespace FMST
 			float lastRolloff{ 0.0f };
 			float lastRim{ 0.0f };
 			float lastPower{ 0.0f };
+			// the factors we put on top of the base in the last write: a value another mod set is taken
+			// back to a base by dividing them out, so our change is never applied twice (no drifting)
+			float fTint[3]{ 1.0f, 1.0f, 1.0f };
+			float fSpecColor[3]{ 1.0f, 1.0f, 1.0f };
+			float fSpec{ 1.0f };
+			float fRolloff{ 1.0f };
+			float fRim{ 1.0f };
+			float fPower{ 1.0f };
 
 			// face only: the FaceGen material we swapped out (a copy, to put back on reset)
 			bool swappedFace{ false };
@@ -143,6 +151,11 @@ namespace FMST
 
 		// Another mod (survival cold/wet tint, NiOverride, RaceMenu ...) changed a value after we wrote it:
 		// take its value as the new base, so both changes show instead of fighting each other.
+		float Unapply(float a_now, float a_factor)
+		{
+			return std::fabs(a_factor) > 0.0001f ? a_now / a_factor : a_now;
+		}
+
 		void AdoptForeign(MatBase* a_mat, Original& a_orig, const char* a_who)
 		{
 			if (!a_orig.written) {
@@ -152,28 +165,32 @@ namespace FMST
 			if (a_orig.hasTint && a_mat->GetFeature() == Feature::kFaceGenRGBTint) {
 				auto& now = static_cast<MatTint*>(a_mat)->tintColor;
 				if (Differs(now, a_orig.lastTint)) {
-					a_orig.tint = now;
+					a_orig.tint.red = Unapply(now.red, a_orig.fTint[0]);
+					a_orig.tint.green = Unapply(now.green, a_orig.fTint[1]);
+					a_orig.tint.blue = Unapply(now.blue, a_orig.fTint[2]);
 					what += " tint";
 				}
 			}
 			if (Differs(a_mat->specularColor, a_orig.lastSpecColor)) {
-				a_orig.specularColor = a_mat->specularColor;
+				a_orig.specularColor.red = Unapply(a_mat->specularColor.red, a_orig.fSpecColor[0]);
+				a_orig.specularColor.green = Unapply(a_mat->specularColor.green, a_orig.fSpecColor[1]);
+				a_orig.specularColor.blue = Unapply(a_mat->specularColor.blue, a_orig.fSpecColor[2]);
 				what += " gloss colour";
 			}
 			if (Differs(a_mat->specularColorScale, a_orig.lastSpecScale)) {
-				a_orig.specular = a_mat->specularColorScale;
+				a_orig.specular = Unapply(a_mat->specularColorScale, a_orig.fSpec);
 				what += " gloss";
 			}
 			if (Differs(a_mat->subSurfaceLightRolloff, a_orig.lastRolloff)) {
-				a_orig.rolloff = a_mat->subSurfaceLightRolloff;
+				a_orig.rolloff = Unapply(a_mat->subSurfaceLightRolloff, a_orig.fRolloff);
 				what += " subsurface";
 			}
 			if (Differs(a_mat->rimLightPower, a_orig.lastRim)) {
-				a_orig.rim = a_mat->rimLightPower;
+				a_orig.rim = Unapply(a_mat->rimLightPower, a_orig.fRim);
 				what += " rim";
 			}
 			if (Differs(a_mat->specularPower, a_orig.lastPower)) {
-				a_orig.power = a_mat->specularPower;
+				a_orig.power = Unapply(a_mat->specularPower, a_orig.fPower);
 				what += " shine size";
 			}
 			if (!what.empty()) {
@@ -203,6 +220,9 @@ namespace FMST
 				tint->tintColor.green = Clamp(a_orig.tint.green * tone * col[1], 0.0f, 2.0f);
 				tint->tintColor.blue = Clamp(a_orig.tint.blue * tone * col[2], 0.0f, 2.0f);
 				a_orig.lastTint = tint->tintColor;
+				for (int c = 0; c < 3; ++c) {
+					a_orig.fTint[c] = tone * col[c];
+				}
 			}
 			a_mat->specularColor.red = Clamp(a_orig.specularColor.red * a_v.glossColor[0], 0.0f, 2.0f);
 			a_mat->specularColor.green = Clamp(a_orig.specularColor.green * a_v.glossColor[1], 0.0f, 2.0f);
@@ -222,6 +242,14 @@ namespace FMST
 			a_mat->specularColorScale = a_orig.specular * gloss;
 			// shine size: a higher specular power gives a smaller, sharper highlight
 			a_mat->specularPower = Clamp(a_orig.power / shine, 1.0f, 1000.0f);
+
+			for (int c = 0; c < 3; ++c) {
+				a_orig.fSpecColor[c] = a_v.glossColor[c];
+			}
+			a_orig.fSpec = gloss;
+			a_orig.fRolloff = Clamp(a_v.warmth, 0.0f, 2.0f);
+			a_orig.fRim = 1.0f / Clamp(a_v.rim, 0.05f, 2.0f);
+			a_orig.fPower = 1.0f / shine;
 
 			a_orig.lastSpecColor = a_mat->specularColor;
 			a_orig.lastSpecScale = a_mat->specularColorScale;
@@ -707,6 +735,9 @@ namespace FMST
 					match.bodyTint[0] = tint.red;
 					match.bodyTint[1] = tint.green;
 					match.bodyTint[2] = tint.blue;
+					if (bodyParams.exact) {
+						std::copy_n(match.bodyTint, 3, match.bodyParams.shaderTint);
+					}
 				}
 			}
 
@@ -788,7 +819,13 @@ namespace FMST
 					}
 				}
 
-				const auto& params = s.isBody ? bodyParams : faceParams;
+				auto params = s.isBody ? bodyParams : faceParams;
+				if (params.exact) {
+					// aim at what the skin shader draws with this part's skin tint, not at the bare texture
+					params.shaderTint[0] = orig.tint.red;
+					params.shaderTint[1] = orig.tint.green;
+					params.shaderTint[2] = orig.tint.blue;
+				}
 				if (!orig.requested || !(orig.lastParams == params) || !(orig.lastMatch == faceMatch)) {
 					if (Tex::Request(lsp, orig.ours, orig.diffusePath, params, faceMatch, orig.slot)) {
 						orig.requested = true;

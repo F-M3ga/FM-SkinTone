@@ -1,4 +1,4 @@
-# FM-SkinTone 0.8
+# FM-SkinTone 0.8.1
 
 Change the skin of the player or one NPC while you play. Pick the character in the menu
 (SKSE Menu Framework, section "FM-SkinTone"), move the sliders, done.
@@ -9,6 +9,14 @@ or an armor/hair/helmet change. Reset (or Keep off) forgets the character.
 
 **Apply all / Apply body / Apply face**: change both, or only one part. Press Apply face again if the
 head did not follow.
+
+## 0.8.1
+
+- Exact colour now aims at what the skin shader draws (texture mixed with the character's skin tint),
+  so the picked colour is what you see before lighting. 0.8.0 matched the bare texture, which the
+  shader then drew much lighter. The log shows each measurement ("Exact colour ...").
+- Fix: gloss / shine size / rim / subsurface drifted further on every apply when another mod (or a
+  shared material) changed them, because our own factor was applied twice.
 
 ## 0.8: texture by default, exact colours, smooth / sharp, safe saving
 

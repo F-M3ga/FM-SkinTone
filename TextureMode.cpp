@@ -175,67 +175,6 @@ namespace FMST::Tex
 			}
 		};
 
-		// ---------------------------------------------------------------- exact colour
-		// average colour of a texture's skin area after the curve (empty, black areas left out)
-		std::optional<std::array<float, 3>> Average(const DirectX::Image& a_img, const Params& a_p)
-		{
-			const Curve curve(a_p);
-			double sum[3]{};
-			int n = 0;
-			float px[3];
-			for (int j = 0; j < 96; ++j) {
-				for (int i = 0; i < 96; ++i) {
-					const auto x = std::min(a_img.width - 1, static_cast<std::size_t>((i + 0.5f) / 96.0f * a_img.width));
-					const auto y = std::min(a_img.height - 1, static_cast<std::size_t>((j + 0.5f) / 96.0f * a_img.height));
-					const auto* in = a_img.pixels + y * a_img.rowPitch + x * 4;
-					if (in[0] + in[1] + in[2] < 15) {
-						continue;
-					}
-					curve.Apply(in, px);
-					for (int c = 0; c < 3; ++c) {
-						sum[c] += px[c];
-					}
-					++n;
-				}
-			}
-			if (n < 16) {
-				return std::nullopt;
-			}
-			return std::array<float, 3>{ float(sum[0] / n), float(sum[1] / n), float(sum[2] / n) };
-		}
-
-		Params ResolveExact(const DirectX::Image& a_img, const Params& a_p)
-	{
-		if (!a_p.exact) {
-			return a_p;
-		}
-		Params p = a_p;
-		p.exact = false;
-		p.tone = 1.0f;
-		p.opacity = 1.0f;  // measure the full recolour; opacity mixes afterwards
-		for (int c = 0; c < 3; ++c) {
-			p.color[c] = 1.0f;
-		}
-		// two rounds: the second one corrects for pixels that hit white or black in the first
-		for (int round = 0; round < 2; ++round) {
-			const auto avg = Average(a_img, p);
-			if (!avg) {
-				return a_p;
-			}
-			for (int c = 0; c < 3; ++c) {
-				const float want = std::clamp(a_p.target[c], 0.0f, 1.0f);
-				p.color[c] = std::clamp(p.color[c] * want / std::max((*avg)[c], 0.004f), 0.0f, 8.0f);
-			}
-		}
-		// fine-tune on top (the face's own tone and colour, or the skin tone slider)
-		const float tone = std::clamp(a_p.tone, 0.0f, 3.0f);
-		for (int c = 0; c < 3; ++c) {
-			p.color[c] = std::clamp(p.color[c] * tone * std::clamp(a_p.color[c], 0.0f, 8.0f), 0.0f, 8.0f);
-		}
-		p.opacity = a_p.opacity;
-		return p;
-	}
-
 		// ---------------------------------------------------------------- smooth / sharp
 		// box blur of the colour channels (alpha untouched); three rounds look like a soft gaussian
 		void BoxH(const std::uint8_t* a_src, std::uint8_t* a_dst, std::size_t a_w, std::size_t a_h, std::size_t a_pitch, int a_r)
@@ -365,6 +304,76 @@ namespace FMST::Tex
 		}
 
 		constexpr int kGrid = 96;  // sample points per side when measuring average colours
+
+		Params ResolveExact(const DirectX::Image& a_img, const Params& a_p, const char* a_what = "")
+		{
+			if (!a_p.exact) {
+				return a_p;
+			}
+			Params p = a_p;
+			p.exact = false;
+			p.tone = 1.0f;
+			p.opacity = 1.0f;  // measure the full recolour; opacity mixes afterwards
+			for (int c = 0; c < 3; ++c) {
+				p.color[c] = 1.0f;
+			}
+			// the texture's skin pixels after contrast / saturation (empty, black areas left out)
+			std::vector<std::array<float, 3>> pts;
+			pts.reserve(96 * 96);
+			{
+				const Curve curve(p);
+				float px[3];
+				for (int j = 0; j < 96; ++j) {
+					for (int i = 0; i < 96; ++i) {
+						const auto* in = PixelAt(a_img, (i + 0.5f) / 96.0f, (j + 0.5f) / 96.0f);
+						if (in[0] + in[1] + in[2] < 15) {
+							continue;
+						}
+						curve.Apply(in, px);
+						pts.push_back({ px[0], px[1], px[2] });
+					}
+				}
+			}
+			if (pts.size() < 16) {
+				return a_p;
+			}
+			const bool shader = a_p.shaderTint[0] >= 0.0f;
+			float before[3]{};
+			for (int c = 0; c < 3; ++c) {
+				const float want = std::clamp(a_p.target[c], 0.0f, 1.0f);
+				const float t = std::clamp(a_p.shaderTint[c], 0.0f, 2.0f);
+				// what the channel looks like with multiplier k: the texture value, or the skin shader's mix of it
+				auto mean = [&](float a_k) {
+					double sum = 0;
+					for (auto& q : pts) {
+						const float b = std::min(1.0f, q[c] * a_k);
+						sum += shader ? Skin(b, t) : b;
+					}
+					return static_cast<float>(sum / pts.size());
+				};
+				before[c] = mean(1.0f);
+				// the result only grows with k: halve the range (k from 0.01 to 8)
+				float lo = std::log(0.01f), hi = std::log(8.0f);
+				for (int it = 0; it < 24; ++it) {
+					const float mid = 0.5f * (lo + hi);
+					(mean(std::exp(mid)) < want ? lo : hi) = mid;
+				}
+				p.color[c] = std::exp(0.5f * (lo + hi));
+			}
+			logger::info("Exact colour {}: looked {} -> x {:.2f} {:.2f} {:.2f} for #{} ({})", a_what,
+				std::format("#{:02X}{:02X}{:02X}", int(before[0] * 255 + 0.5f), int(before[1] * 255 + 0.5f), int(before[2] * 255 + 0.5f)),
+				p.color[0], p.color[1], p.color[2],
+				std::format("{:02X}{:02X}{:02X}", int(a_p.target[0] * 255 + 0.5f), int(a_p.target[1] * 255 + 0.5f), int(a_p.target[2] * 255 + 0.5f)),
+				shader ? "as the skin shader draws it" : "texture");
+			// fine-tune on top (the face's own tone and colour)
+			const float tone = std::clamp(a_p.tone, 0.0f, 3.0f);
+			for (int c = 0; c < 3; ++c) {
+				p.color[c] = std::clamp(p.color[c] * tone * std::clamp(a_p.color[c], 0.0f, 8.0f), 0.0f, 8.0f);
+			}
+			p.opacity = a_p.opacity;
+			return p;
+		}
+
 
 		// average skin colour of the body as the shader draws it, after our recolour
 		std::optional<std::array<float, 3>> BodyAverage(const DirectX::Image& a_body, const Match& a_m)
@@ -517,7 +526,7 @@ namespace FMST::Tex
 			}
 			const DirectX::Image* src = decoded->GetImage(0, 0, 0);
 
-			Params params = ResolveExact(*src, a_job.params);
+			Params params = ResolveExact(*src, a_job.params, a_job.path.c_str());
 			if (a_job.match.on && a_job.match.strength > 0.0f) {
 				auto body = Decode(a_job.match.bodyPath, a_job.bodyFile);
 				auto tint = a_job.match.faceTintPath.empty() ? nullptr : Decode(a_job.match.faceTintPath, a_job.tintFile);
@@ -529,7 +538,7 @@ namespace FMST::Tex
 				src = decoded->GetImage(0, 0, 0);
 				if (body) {
 					Match m = a_job.match;
-					m.bodyParams = ResolveExact(*body->GetImage(0, 0, 0), m.bodyParams);  // the body as it will really look
+					m.bodyParams = ResolveExact(*body->GetImage(0, 0, 0), m.bodyParams, "(body, for the face match)");  // the body as it will really look
 					if (auto target = BodyAverage(*body->GetImage(0, 0, 0), m)) {
 						const auto k = FaceCorrection(*src, tint ? tint->GetImage(0, 0, 0) : nullptr, params, a_job.match, *target);
 						for (int c = 0; c < 3; ++c) {
