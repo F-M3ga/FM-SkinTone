@@ -1,0 +1,107 @@
+name: Build FMPostRacemenu
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write  # publish a Release (zip downloadable without a GitHub account) for v* tags
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Get code
+        uses: actions/checkout@v4
+
+      - name: Get CommonLibSSE-NG
+        run: git clone --depth 1 --branch ng --recurse-submodules --shallow-submodules https://github.com/alandtse/CommonLibVR.git lib/commonlibsse-ng
+
+      - name: CommonLib version
+        id: clib
+        shell: pwsh
+        run: echo "sha=$(git -C lib/commonlibsse-ng rev-parse HEAD)" >> $env:GITHUB_OUTPUT
+
+      - name: Restore cache
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            C:\Users\runneradmin\AppData\Local\.xmake\packages
+            build\.build_cache
+          key: fmskintone-${{ steps.clib.outputs.sha }}-${{ hashFiles('xmake.lua') }}
+          restore-keys: |
+            fmskintone-${{ steps.clib.outputs.sha }}-
+            fmskintone-
+
+      - name: Install xmake
+        uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: latest
+
+      - name: Configure
+        run: xmake f -m releasedbg --ccache=y -y
+
+      - name: Build
+        run: xmake -y -v
+
+      - name: Save cache
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            C:\Users\runneradmin\AppData\Local\.xmake\packages
+            build\.build_cache
+          key: fmskintone-${{ steps.clib.outputs.sha }}-${{ hashFiles('xmake.lua') }}-${{ github.run_id }}
+
+      - name: Make mod folder
+        shell: pwsh
+        run: |
+          $root = "package/SKSE/Plugins"
+          New-Item -ItemType Directory -Force -Path $root | Out-Null
+          $dll = Get-ChildItem -Recurse -Path build -Filter FMPostRacemenu.dll | Select-Object -First 1
+          if (-not $dll) { throw "FMPostRacemenu.dll not found" }
+          Copy-Item $dll.FullName $root/
+          $pdb = Get-ChildItem -Recurse -Path build -Filter FMPostRacemenu.pdb | Select-Object -First 1
+          if ($pdb) { Copy-Item $pdb.FullName $root/ }
+          Copy-Item README.md package/FMPostRacemenu_README.md
+
+          # 64 tiny placeholder textures for texture mode (4x4, uncompressed). The mod shows its
+          # recoloured skin through them; they are never drawn themselves.
+          $tex = "package/textures/FMPostRacemenu"
+          New-Item -ItemType Directory -Force -Path $tex | Out-Null
+          New-Item -ItemType Directory -Force -Path "package/SKSE/Plugins/FMPostRacemenu/Presets" | Out-Null
+          for ($i = 0; $i -lt 64; $i++) {
+            $ms = New-Object System.IO.MemoryStream
+            $w = New-Object System.IO.BinaryWriter($ms)
+            $w.Write([byte[]](0x44, 0x44, 0x53, 0x20))   # "DDS "
+            $w.Write([int32]124); $w.Write([int32]0x100F); $w.Write([int32]4); $w.Write([int32]4)
+            $w.Write([int32]16); $w.Write([int32]0); $w.Write([int32]0)
+            for ($r = 0; $r -lt 11; $r++) { $w.Write([int32]0) }
+            $w.Write([int32]32); $w.Write([int32]0x41); $w.Write([int32]0); $w.Write([int32]32)
+            $w.Write([uint32]16711680); $w.Write([uint32]65280); $w.Write([uint32]255); $w.Write([uint32]4278190080)
+            $w.Write([int32]0x1000); $w.Write([int32]0); $w.Write([int32]0); $w.Write([int32]0); $w.Write([int32]0)
+            for ($p = 0; $p -lt 16; $p++) { $w.Write([byte[]](0x80, 0x80, 0x80, 0xFF)) }
+            $w.Flush()
+            [System.IO.File]::WriteAllBytes((Join-Path (Resolve-Path $tex) ("slot{0:D2}.dds" -f $i)), $ms.ToArray())
+          }
+          if ((Get-Item "$tex/slot00.dds").Length -ne 192) { throw "placeholder texture has the wrong size" }
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: FMPostRacemenu
+          path: package/
+
+      - name: Make release zip
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        run: Compress-Archive -Path package/* -DestinationPath "FMPostRacemenu-${{ github.ref_name }}.zip"
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release create "${{ github.ref_name }}" "FMPostRacemenu-${{ github.ref_name }}.zip" --repo "${{ github.repository }}" --title "FMPostRacemenu ${{ github.ref_name }}" --notes "Install the zip with your mod manager. See FMPostRacemenu_README.md inside for what is new." --target "${{ github.sha }}"
