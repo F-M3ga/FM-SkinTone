@@ -160,19 +160,28 @@ namespace FMST::Palette
 	const std::vector<Swatch>& Recommended()
 	{
 		// tone + colour multipliers for an average light skin texture, light to deep
+		auto make = [](const char* a_name, float a_tone, float a_r, float a_g, float a_b) {
+			Swatch s;
+			s.name = a_name;
+			s.tone = a_tone;
+			s.color[0] = a_r;
+			s.color[1] = a_g;
+			s.color[2] = a_b;
+			return s;
+		};
 		static const std::vector<Swatch> list{
-			{ "Porcelain", 1.15f, { 1.00f, 0.97f, 0.96f } },
-			{ "Fair", 1.05f, { 1.00f, 0.96f, 0.92f } },
-			{ "Light (unchanged)", 1.00f, { 1.00f, 1.00f, 1.00f } },
-			{ "Warm beige", 0.92f, { 1.00f, 0.92f, 0.82f } },
-			{ "Olive", 0.82f, { 0.95f, 0.93f, 0.78f } },
-			{ "Tan", 0.72f, { 1.00f, 0.86f, 0.70f } },
-			{ "Caramel", 0.60f, { 1.00f, 0.80f, 0.62f } },
-			{ "Brown", 0.46f, { 0.96f, 0.76f, 0.60f } },
-			{ "Dark brown", 0.32f, { 0.92f, 0.74f, 0.60f } },
-			{ "Deep ebony", 0.18f, { 0.86f, 0.74f, 0.68f } },
-			{ "Blue-black", 0.12f, { 0.82f, 0.82f, 0.92f } },
-			{ "Ashen grey", 0.80f, { 0.85f, 0.88f, 0.92f } },
+			make("Porcelain", 1.15f, 1.00f, 0.97f, 0.96f),
+			make("Fair", 1.05f, 1.00f, 0.96f, 0.92f),
+			make("Light (unchanged)", 1.00f, 1.00f, 1.00f, 1.00f),
+			make("Warm beige", 0.92f, 1.00f, 0.92f, 0.82f),
+			make("Olive", 0.82f, 0.95f, 0.93f, 0.78f),
+			make("Tan", 0.72f, 1.00f, 0.86f, 0.70f),
+			make("Caramel", 0.60f, 1.00f, 0.80f, 0.62f),
+			make("Brown", 0.46f, 0.96f, 0.76f, 0.60f),
+			make("Dark brown", 0.32f, 0.92f, 0.74f, 0.60f),
+			make("Deep ebony", 0.18f, 0.86f, 0.74f, 0.68f),
+			make("Blue-black", 0.12f, 0.82f, 0.82f, 0.92f),
+			make("Ashen grey", 0.80f, 0.85f, 0.88f, 0.92f),
 		};
 		return list;
 	}
