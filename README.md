@@ -1,4 +1,4 @@
-# FM-SkinTone 0.7
+# FM-SkinTone 0.8
 
 Change the skin of the player or one NPC while you play. Pick the character in the menu
 (SKSE Menu Framework, section "FM-SkinTone"), move the sliders, done.
@@ -9,6 +9,29 @@ or an armor/hair/helmet change. Reset (or Keep off) forgets the character.
 
 **Apply all / Apply body / Apply face**: change both, or only one part. Press Apply face again if the
 head did not follow.
+
+## 0.8: texture by default, exact colours, smooth / sharp, safe saving
+
+- **Texture mode is the default.** Shader mode is still there (fast, experimental) but can make the
+  face too dark.
+- **Exact colour** (texture mode): pick a colour (RGB, HSV or hex, like RaceMenu) and the mod
+  measures the skin texture and makes its average exactly that colour. Palette colours with a hex
+  code switch it on.
+- **My palette** (`Palette.json`): add colours in game with the picker or a hex code, add the
+  current skin colour, right-click a colour to rename, move or remove it. 0.7 favourites move in
+  automatically. Comes with 11 starting colours (Taupe #876A62, Light taupe #9F847D,
+  Porcelain pink #F9DBCF, Cool taupe #7D625D, Warm tan #B48372, Chestnut #7C5144,
+  Ash taupe #98827D, Ivory #FDEBDE, Mauve taupe #816560, Soft taupe #7D635D, Cocoa taupe #82645D).
+- **Smooth / Sharp** (texture mode): blur the skin texture for softer skin or sharpen it for more
+  detail, with **Detail size**. **Shine follows smoothness** makes smooth skin shine softer.
+- **My look in every save** (player): one button stores the player's look as a preset and assigns it,
+  for every character you play or only for this character (by name). New games get it too.
+- **Safe saving**: presets, palette and assignments are written to a temporary file first and
+  swapped in, with a `.bak` of the previous version that is used when a file is damaged. The
+  co-save stores every setting by name and checks each value when loading, so newer versions
+  never misread older saves. An assigned preset is also copied into the save, so the look stays
+  when the preset file goes missing. 0.7 saves are read and converted on the next save.
+- Fix: crash when switching from texture to shader mode with "Face follows body" (0.7.1).
 
 ## Picking a character
 
@@ -89,6 +112,8 @@ They are not tied to a save or a character: load one on anybody, in any save.
 ## Files
 
 - `SKSE\Plugins\FM-SkinTone.dll`
+- `SKSE\Plugins\FM-SkinTone\Palette.json`, `Assignments.json`, `Presets\*.ini` - made when you
+  save something (with MO2: in overwrite), each with a `.bak` backup
 - `textures\FM-SkinTone\slot00.dds ... slot63.dds` - tiny placeholders texture mode shows its
   recoloured skin through. Needed for texture mode.
 

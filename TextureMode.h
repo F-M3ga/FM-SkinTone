@@ -15,6 +15,14 @@ namespace FMST::Tex
 		float color[3]{ 1.0f, 1.0f, 1.0f };
 		float opacity{ 1.0f };  // 0 = original texture, 1 = full recolour
 
+		// exact colour: the colour multipliers are measured from the texture so its average skin colour
+		// becomes `target`; tone and color then only fine-tune on top of that (1 = exact)
+		bool exact{ false };
+		float target[3]{ 0.5f, 0.4f, 0.35f };
+
+		float detail{ 0.0f };      // -1 smooth (blur) .. 1 sharp, after the recolour
+		float detailSize{ 1.0f };  // the size of the details it works on (1 = pores and small spots)
+
 		bool operator==(const Params&) const = default;
 	};
 

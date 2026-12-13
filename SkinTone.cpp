@@ -2,6 +2,7 @@
 #include "TextureMode.h"
 #include "Assign.h"
 #include "Presets.h"
+#include "ValuesIO.h"
 
 namespace FMST
 {
@@ -209,9 +210,18 @@ namespace FMST
 			a_mat->subSurfaceLightRolloff = a_orig.rolloff * Clamp(a_v.warmth, 0.0f, 2.0f);
 			// a higher rim power gives a thinner rim, so less rim light = a higher power
 			a_mat->rimLightPower = a_orig.rim / Clamp(a_v.rim, 0.05f, 2.0f);
-			a_mat->specularColorScale = a_orig.specular * Clamp(a_v.gloss, 0.0f, 3.0f);
+			// gloss follows smoothness (texture mode): smooth skin gets a softer, bigger shine, sharp skin a
+			// smaller, crisper one
+			float shine = Clamp(a_v.shineSize, 0.1f, 4.0f);
+			float gloss = Clamp(a_v.gloss, 0.0f, 3.0f);
+			if (a_v.glossFollows && a_v.mode == kTextureMode) {
+				const float d = Clamp(a_v.detail, -1.0f, 1.0f);
+				shine *= 1.0f - 0.4f * d;
+				gloss *= 1.0f + 0.1f * d;
+			}
+			a_mat->specularColorScale = a_orig.specular * gloss;
 			// shine size: a higher specular power gives a smaller, sharper highlight
-			a_mat->specularPower = Clamp(a_orig.power / Clamp(a_v.shineSize, 0.1f, 4.0f), 1.0f, 1000.0f);
+			a_mat->specularPower = Clamp(a_orig.power / shine, 1.0f, 1000.0f);
 
 			a_orig.lastSpecColor = a_mat->specularColor;
 			a_orig.lastSpecScale = a_mat->specularColorScale;
@@ -648,6 +658,16 @@ namespace FMST
 			bodyParams.saturation = a_values.saturation;
 			std::copy_n(a_values.color, 3, bodyParams.color);
 			bodyParams.opacity = a_values.opacity;
+			bodyParams.detail = a_values.detail;
+			bodyParams.detailSize = a_values.detailSize;
+			if (a_values.exactColor) {
+				// the texture is measured and its average becomes the picked colour; the skin tone and
+				// colour sliders are not used then (the face fine-tune still is)
+				bodyParams.exact = true;
+				std::copy_n(a_values.target, 3, bodyParams.target);
+				bodyParams.tone = 1.0f;
+				std::fill_n(bodyParams.color, 3, 1.0f);
+			}
 
 			Tex::Params faceParams = bodyParams;
 			faceParams.tone *= a_values.faceTone;
@@ -833,6 +853,8 @@ namespace FMST
 		std::map<RE::FormID, Values> g_remember;
 		std::map<RE::FormID, std::uint32_t> g_reapplyToken;  // newest scheduled re-apply per character
 		std::set<RE::FormID> g_applied;                      // changed in this session: g_values is what they should show
+		std::map<RE::FormID, Values> g_presetCopy;           // last values of an assigned preset, stored in the save:
+		                                                     // used when the preset file is gone (mod reinstalled ...)
 
 		void Remember(RE::FormID a_id, const Values& a_values)
 		{
@@ -909,10 +931,19 @@ namespace FMST
 				Values v;
 				std::string msg;
 				if (Presets::Load(*preset, v, msg)) {
+					Sanitize(v);
 					std::lock_guard lock(g_lock);
 					g_values[id] = v;
 					g_applied.insert(id);
+					g_presetCopy[id] = v;
 					return v;
+				}
+				std::lock_guard lock(g_lock);
+				if (auto it = g_presetCopy.find(id); it != g_presetCopy.end()) {
+					logger::warn("Preset \"{}\" for {} not found - using the copy stored in the save", *preset, NameOf(a_actor));
+					g_values[id] = it->second;
+					g_applied.insert(id);
+					return it->second;
 				}
 				logger::warn("Preset \"{}\" for {} not found", *preset, NameOf(a_actor));
 			}
@@ -1134,69 +1165,123 @@ namespace FMST
 
 		// ---------------------------------------------------------------- co-save
 		constexpr std::uint32_t kRecord = 'FSTV';
-		constexpr std::uint32_t kRecordVersion = 1;
+		constexpr std::uint32_t kRecordVersion = 2;  // 1: raw Values bytes (0.1 - 0.7), 2: name/value list (0.8)
+
+		enum class Kind : std::uint8_t
+		{
+			kKeep = 0,        // "Keep" for this character in this save
+			kPresetCopy = 1,  // copy of its assigned preset, in case the preset file goes missing
+		};
 
 		void OnGameSave(SKSE::SerializationInterface* a_intfc)
 		{
-			std::map<RE::FormID, Values> copy;
+			std::map<RE::FormID, Values> keep;
+			std::map<RE::FormID, Values> copies;
 			{
 				std::lock_guard lock(g_lock);
-				copy = g_remember;
+				keep = g_remember;
+				copies = g_presetCopy;
 			}
 			if (!a_intfc->OpenRecord(kRecord, kRecordVersion)) {
 				logger::error("Could not write to the co-save");
 				return;
 			}
-			const auto count = static_cast<std::uint32_t>(copy.size());
-			const auto size = static_cast<std::uint32_t>(sizeof(Values));
-			a_intfc->WriteRecordData(count);
-			a_intfc->WriteRecordData(size);
-			for (auto& [id, values] : copy) {
-				a_intfc->WriteRecordData(id);
-				a_intfc->WriteRecordData(&values, size);
+			a_intfc->WriteRecordData(static_cast<std::uint32_t>(keep.size() + copies.size()));
+			auto put = [&](const std::map<RE::FormID, Values>& a_map, Kind a_kind) {
+				for (auto& [id, values] : a_map) {
+					a_intfc->WriteRecordData(id);
+					a_intfc->WriteRecordData(static_cast<std::uint8_t>(a_kind));
+					ValuesIO::Write(a_intfc, values);
+				}
+			};
+			put(keep, Kind::kKeep);
+			put(copies, Kind::kPresetCopy);
+			logger::info("Saved {} remembered character(s) and {} preset copy(ies)", keep.size(), copies.size());
+		}
+
+		// 0.1 - 0.7 saves: the Values struct as raw bytes
+		void ReadOldRecord(SKSE::SerializationInterface* a_intfc, std::map<RE::FormID, Values>& a_keep)
+		{
+			std::uint32_t count = 0, size = 0;
+			a_intfc->ReadRecordData(count);
+			a_intfc->ReadRecordData(size);
+			// the old layout, up to and including recolorMakeup (0.7)
+			constexpr std::size_t kOldSize = offsetof(Values, recolorMakeup) + sizeof(bool);
+			if (size == 0 || size > 4096 || count > 100000) {
+				return;
 			}
-			logger::info("Saved {} remembered character(s)", count);
+			std::vector<std::uint8_t> buffer(size);
+			for (std::uint32_t i = 0; i < count; ++i) {
+				RE::FormID oldId = 0, newId = 0;
+				a_intfc->ReadRecordData(oldId);
+				if (a_intfc->ReadRecordData(buffer.data(), size) != size) {
+					break;
+				}
+				Values v;  // newer fields keep their defaults
+				std::memcpy(&v, buffer.data(), std::min<std::size_t>({ size, kOldSize, sizeof(Values) }));
+				for (bool* b : { &v.faceFollows, &v.autoMatch, &v.body, &v.face, &v.keep, &v.genitals, &v.recolorMakeup }) {
+					*b = *reinterpret_cast<std::uint8_t*>(b) != 0;  // raw bytes: make every bool a real 0 / 1
+				}
+				Sanitize(v);
+				if (a_intfc->ResolveFormID(oldId, newId)) {
+					a_keep[newId] = v;
+				}
+			}
+			logger::info("Read an older FM-SkinTone save record; it is stored in the new format on the next save");
 		}
 
 		void OnGameLoad(SKSE::SerializationInterface* a_intfc)
 		{
-			std::map<RE::FormID, Values> loaded;
+			std::map<RE::FormID, Values> keep;
+			std::map<RE::FormID, Values> copies;
 			std::uint32_t type, version, length;
 			while (a_intfc->GetNextRecordInfo(type, version, length)) {
-				if (type != kRecord || version != kRecordVersion) {
+				if (type != kRecord) {
 					continue;
 				}
-				std::uint32_t count = 0, size = 0;
-				a_intfc->ReadRecordData(count);
-				a_intfc->ReadRecordData(size);
-				if (size == 0 || size > 4096 || count > 100000) {
-					break;
+				if (version == 1) {
+					ReadOldRecord(a_intfc, keep);
+					continue;
 				}
-				std::vector<std::uint8_t> buffer(size);
+				if (version != kRecordVersion) {
+					logger::warn("Skipped an FM-SkinTone save record of unknown version {}", version);
+					continue;
+				}
+				std::uint32_t count = 0;
+				a_intfc->ReadRecordData(count);
+				if (count > 100000) {
+					continue;
+				}
 				for (std::uint32_t i = 0; i < count; ++i) {
 					RE::FormID oldId = 0, newId = 0;
-					a_intfc->ReadRecordData(oldId);
-					if (a_intfc->ReadRecordData(buffer.data(), size) != size) {
+					std::uint8_t kind = 0;
+					Values v;
+					if (!a_intfc->ReadRecordData(oldId) || !a_intfc->ReadRecordData(kind) || !ValuesIO::Read(a_intfc, v)) {
+						logger::error("FM-SkinTone save record is cut off after {} entries; the rest is skipped", i);
 						break;
 					}
-					Values v;  // a record from another version keeps defaults for what it lacks
-					std::memcpy(&v, buffer.data(), std::min<std::size_t>(size, sizeof(Values)));
-					if (a_intfc->ResolveFormID(oldId, newId)) {
-						loaded[newId] = v;
+					Sanitize(v);
+					if (!a_intfc->ResolveFormID(oldId, newId)) {
+						continue;  // the character's plugin is no longer loaded
 					}
+					(kind == static_cast<std::uint8_t>(Kind::kPresetCopy) ? copies : keep)[newId] = v;
 				}
 			}
+			const auto n = keep.size();
+			const auto c = copies.size();
 			{
 				std::lock_guard lock(g_lock);
-				g_remember = loaded;
+				g_remember = std::move(keep);
+				g_presetCopy = std::move(copies);
 			}
-			logger::info("Loaded {} remembered character(s)", loaded.size());
+			logger::info("Loaded {} remembered character(s) and {} preset copy(ies)", n, c);
 		}
 
 		void OnGameRevert(SKSE::SerializationInterface*)
 		{
 			std::lock_guard lock(g_lock);
 			g_remember.clear();
+			g_presetCopy.clear();
 			g_applied.clear();  // a new session: assigned presets and Keep decide again
 			g_values.clear();
 		}
@@ -1208,6 +1293,9 @@ namespace FMST
 			t.name = NameOf(a_actor);
 			auto base = a_actor->GetActorBase();
 			t.baseId = base ? base->GetFormID() : 0;
+			if (a_actor->IsPlayerRef()) {
+				Assign::SetPlayerName(t.name);
+			}
 			t.key = Assign::KeyOf(a_actor);
 			if (t.key.empty()) {
 				t.key = Assign::KeyOf(base);  // made in game: use its NPC record
@@ -1268,10 +1356,12 @@ namespace FMST
 
 	void SetValues(RE::FormID a_id, const Values& a_values)
 	{
+		Values v = a_values;
+		Sanitize(v);
 		std::lock_guard lock(g_lock);
-		g_values[a_id] = a_values;
+		g_values[a_id] = v;
 		if (g_remember.contains(a_id) || !a_values.keep) {
-			Remember(a_id, a_values);  // keep the stored copy up to date (or drop it when Keep is off)
+			Remember(a_id, v);  // keep the stored copy up to date (or drop it when Keep is off)
 		}
 	}
 
@@ -1365,6 +1455,9 @@ namespace FMST
 
 	void OnPostLoad()
 	{
+		if (auto player = RE::PlayerCharacter::GetSingleton()) {
+			Assign::SetPlayerName(NameOf(player));
+		}
 		std::vector<RE::FormID> ids;
 		{
 			std::lock_guard lock(g_lock);
@@ -1418,6 +1511,50 @@ namespace FMST
 	bool Unassign(const std::string& a_key, std::string& a_message)
 	{
 		return Assign::Remove(a_key, a_message);
+	}
+
+	std::string PlayerName()
+	{
+		return Assign::PlayerName();
+	}
+
+	bool SavePlayerLook(bool a_thisCharacterOnly, std::string& a_message)
+	{
+		constexpr RE::FormID kPlayer = 0x14;
+		const auto name = Assign::PlayerName();
+		if (a_thisCharacterOnly && name.empty()) {
+			a_message = "Pick the player first (Player button), so the mod knows your character's name.";
+			return false;
+		}
+		// preset names allow letters, digits, space, - and _ only
+		std::string clean;
+		for (unsigned char c : name) {
+			if (std::isalnum(c) || c == ' ' || c == '-' || c == '_') {
+				clean.push_back(static_cast<char>(c));
+			}
+		}
+		const std::string preset = a_thisCharacterOnly ? "My look - " + (clean.empty() ? std::string("player") : clean) : "My look";
+		const std::string key = a_thisCharacterOnly ? Assign::PlayerKey(name) : "player";
+		const std::string label = a_thisCharacterOnly ? name + " (this character)" : "Player (every character)";
+
+		Values v = GetValues(kPlayer);
+		v.body = true;
+		v.face = true;
+		if (!Presets::Save(preset, v, a_message)) {
+			return false;
+		}
+		if (!Assign::Set(key, label, preset, kPlayer, a_message)) {
+			return false;
+		}
+		{
+			std::lock_guard lock(g_lock);
+			g_presetCopy[kPlayer] = v;
+		}
+		a_message = a_thisCharacterOnly ?
+		                std::format("Saved. {} gets this look in every save (preset \"{}\").", name, preset) :
+		                std::format("Saved. Every character you play gets this look in every save (preset \"{}\").", preset);
+		logger::info("{}", a_message);
+		return true;
 	}
 }
 

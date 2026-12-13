@@ -1,4 +1,6 @@
 #include "Presets.h"
+#include "SafeFile.h"
+#include "ValuesIO.h"
 
 #include <filesystem>
 #include <fstream>
@@ -41,45 +43,6 @@ namespace FMST::Presets
 			return Dir() / (a_name + ".ini");
 		}
 
-		struct Field
-		{
-			const char* key;
-			float* f{ nullptr };
-			bool* b{ nullptr };
-			int* i{ nullptr };
-			float lo{ 0.0f };
-			float hi{ 0.0f };
-		};
-
-		std::vector<Field> Fields(Values& v)
-		{
-			return {
-				{ "mode", nullptr, nullptr, &v.mode },
-				{ "tone", &v.tone, nullptr, nullptr, 0.0f, 3.0f },
-				{ "colorR", &v.color[0], nullptr, nullptr, 0.0f, 2.0f },
-				{ "colorG", &v.color[1], nullptr, nullptr, 0.0f, 2.0f },
-				{ "colorB", &v.color[2], nullptr, nullptr, 0.0f, 2.0f },
-				{ "contrast", &v.contrast, nullptr, nullptr, 0.2f, 4.0f },
-				{ "saturation", &v.saturation, nullptr, nullptr, 0.0f, 3.0f },
-				{ "faceTone", &v.faceTone, nullptr, nullptr, 0.0f, 2.0f },
-				{ "faceColorR", &v.faceColor[0], nullptr, nullptr, 0.0f, 2.0f },
-				{ "faceColorG", &v.faceColor[1], nullptr, nullptr, 0.0f, 2.0f },
-				{ "faceColorB", &v.faceColor[2], nullptr, nullptr, 0.0f, 2.0f },
-				{ "faceFollows", nullptr, &v.faceFollows },
-				{ "genitals", nullptr, &v.genitals },
-				{ "autoMatch", nullptr, &v.autoMatch },
-				{ "matchStrength", &v.matchStrength, nullptr, nullptr, 0.0f, 1.0f },
-				{ "warmth", &v.warmth, nullptr, nullptr, 0.0f, 2.0f },
-				{ "rim", &v.rim, nullptr, nullptr, 0.0f, 2.0f },
-				{ "gloss", &v.gloss, nullptr, nullptr, 0.0f, 3.0f },
-				{ "glossColorR", &v.glossColor[0], nullptr, nullptr, 0.0f, 2.0f },
-				{ "glossColorG", &v.glossColor[1], nullptr, nullptr, 0.0f, 2.0f },
-				{ "glossColorB", &v.glossColor[2], nullptr, nullptr, 0.0f, 2.0f },
-				{ "opacity", &v.opacity, nullptr, nullptr, 0.0f, 1.0f },
-				{ "shineSize", &v.shineSize, nullptr, nullptr, 0.1f, 4.0f },
-				{ "recolorMakeup", nullptr, &v.recolorMakeup },
-			};
-		}
 	}
 
 	std::string Folder()
@@ -110,25 +73,10 @@ namespace FMST::Presets
 			a_message = "Type a name first (letters, digits, space, - or _).";
 			return false;
 		}
-		std::error_code ec;
-		fs::create_directories(Dir(), ec);
-		std::ofstream file(FileOf(name), std::ios::trunc);
-		if (!file) {
-			a_message = "Could not write the preset file.";
-			return false;
-		}
 		Values v = a_values;
-		file << "; FM-SkinTone preset\n";
-		for (auto& f : Fields(v)) {
-			file << f.key << '=';
-			if (f.f) {
-				file << std::format("{:.3f}", *f.f);
-			} else if (f.b) {
-				file << (*f.b ? 1 : 0);
-			} else if (f.i) {
-				file << *f.i;
-			}
-			file << '\n';
+		Sanitize(v);
+		if (!SafeFile::Write(FileOf(name), ValuesIO::ToText(v), a_message)) {
+			return false;
 		}
 		a_message = "Saved preset \"" + name + "\".";
 		logger::info("{}", a_message);
@@ -137,47 +85,21 @@ namespace FMST::Presets
 
 	bool Load(const std::string& a_name, Values& a_values, std::string& a_message)
 	{
-		std::ifstream file(FileOf(Clean(a_name)));
-		if (!file) {
+		const auto text = SafeFile::Read(FileOf(Clean(a_name)), [](const std::string& a_text) {
+			return a_text.find('=') != std::string::npos;  // an empty or cut-off file is not a preset
+		});
+		if (!text) {
 			a_message = "Preset not found.";
 			return false;
 		}
-		Values v;  // keys missing from an older preset keep their default
-		auto fields = Fields(v);
-		std::string line;
-		while (std::getline(file, line)) {
-			const auto eq = line.find('=');
-			if (line.empty() || line[0] == ';' || eq == std::string::npos) {
-				continue;
-			}
-			const auto key = line.substr(0, eq);
-			const auto value = line.substr(eq + 1);
-			for (auto& f : fields) {
-				if (key != f.key) {
-					continue;
-				}
-				try {
-					if (f.f) {
-						const float x = std::stof(value);
-						*f.f = std::isfinite(x) ? std::clamp(x, f.lo, f.hi) : *f.f;
-					} else if (f.b) {
-						*f.b = std::stoi(value) != 0;
-					} else if (f.i) {
-						*f.i = std::clamp(std::stoi(value), 0, 1);
-					}
-				} catch (...) {
-				}
-			}
-		}
-		a_values = v;
+		a_values = ValuesIO::FromText(*text);  // keys missing from an older preset keep their default
 		a_message = "Loaded preset \"" + Clean(a_name) + "\".";
 		return true;
 	}
 
 	bool Remove(const std::string& a_name, std::string& a_message)
 	{
-		std::error_code ec;
-		if (!fs::remove(FileOf(Clean(a_name)), ec)) {
+		if (!SafeFile::Remove(FileOf(Clean(a_name)))) {
 			a_message = "Could not delete the preset.";
 			return false;
 		}

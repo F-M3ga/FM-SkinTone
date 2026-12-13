@@ -17,6 +17,12 @@ namespace FMST::Assign
 	std::string KeyOf(const RE::TESForm* a_form);  // empty when the form cannot be stored (made in game)
 	void Load();                                   // at kDataLoaded: read the file and resolve the characters
 
+	// the player character can also be stored as "player:Name": that one wins over plain "player",
+	// so each character you play can have its own look
+	std::string PlayerKey(const std::string& a_playerName);
+	void SetPlayerName(const std::string& a_name);  // game thread, after loading or picking the player
+	std::string PlayerName();
+
 	// any thread
 	std::optional<std::string> PresetFor(RE::FormID a_refId, RE::FormID a_baseId);
 	std::vector<Entry> List();

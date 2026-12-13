@@ -160,67 +160,193 @@ namespace FMST::UI
 			return loaded;
 		}
 
-		char g_favName[48]{ "My colour" };
-		std::string g_favMessage;
+		// palette (menu thread only)
+		char g_newName[48]{ "My colour" };
+		char g_newHex[16]{ "876A62" };
+		float g_newColor[3]{ 0x87 / 255.0f, 0x6A / 255.0f, 0x62 / 255.0f };
+		char g_renameBuf[48]{};
+		std::string g_palMessage;
+
+		void UseSwatch(Values& a_v, const Palette::Swatch& a_s)
+		{
+			a_v.tone = a_s.tone;
+			std::copy_n(a_s.color, 3, a_v.color);
+			if (a_s.hasRgb) {
+				std::copy_n(a_s.rgb, 3, a_v.target);
+				a_v.exactColor = a_v.mode == kTextureMode;  // shader mode uses tone + colour
+			} else {
+				a_v.exactColor = false;
+			}
+		}
+
+		// the character's current skin colour as a swatch
+		Palette::Swatch CurrentSwatch(const Values& a_v, const char* a_name)
+		{
+			if (a_v.exactColor) {
+				return Palette::FromRgb(a_name, a_v.target);
+			}
+			Palette::Swatch s;
+			s.name = a_name;
+			s.tone = a_v.tone;
+			std::copy_n(a_v.color, 3, s.color);
+			return s;
+		}
+
+		bool SwatchButton(const char* a_id, const Palette::Swatch& a_s)
+		{
+			float rgb[3];
+			Palette::Preview(a_s, rgb);
+			const bool clicked = ColorButton(a_id, ImVec4(rgb[0], rgb[1], rgb[2], 1.0f), ImGuiColorEditFlags_NoTooltip, ImVec2(30.0f, 30.0f));
+			if (IsItemHovered()) {
+				SetTooltip("%s", a_s.hasRgb ? std::format("{}  #{}", a_s.name, Palette::Hex(a_s.rgb)).c_str() : a_s.name.c_str());
+			}
+			return clicked;
+		}
 
 		// returns true when a swatch was picked into a_v
 		bool PaletteSection(Values& a_v)
 		{
-			if (!CollapsingHeader("Colour palette")) {
+			if (!CollapsingHeader("Colour palette", ImGuiTreeNodeFlags_DefaultOpen)) {
 				return false;
 			}
 			bool picked = false;
-			auto swatch = [&](const char* a_id, const Palette::Swatch& a_s) {
-				float rgb[3];
-				Palette::Preview(a_s, rgb);
-				if (ColorButton(a_id, ImVec4(rgb[0], rgb[1], rgb[2], 1.0f), ImGuiColorEditFlags_NoTooltip, ImVec2(30.0f, 30.0f))) {
-					a_v.tone = a_s.tone;
-					std::copy_n(a_s.color, 3, a_v.color);
-					picked = true;
-				}
-				Tip(a_s.name.c_str());
-			};
 
-			TextColored(kGrey, "Recommended (sets skin tone + skin colour)");
-			const auto& rec = Palette::Recommended();
-			for (std::size_t i = 0; i < rec.size(); ++i) {
-				if (i % 6 != 0) {
+			TextColored(kGrey, "My palette  (click = use, right-click = rename / move / remove)");
+			const auto mine = Palette::Mine();
+			if (mine.empty()) {
+				TextColored(kGrey, "Empty. Add colours below.");
+			}
+			for (std::size_t i = 0; i < mine.size(); ++i) {
+				if (i % 8 != 0) {
 					SameLine();
 				}
-				swatch(std::format("##rec{}", i).c_str(), rec[i]);
-			}
-
-			TextColored(kGrey, "Favourites");
-			const auto favs = Palette::Favourites();
-			if (favs.empty()) {
-				TextColored(kGrey, "None yet.");
-			}
-			for (std::size_t i = 0; i < favs.size(); ++i) {
 				PushID(static_cast<int>(i));
-				swatch("##fav", favs[i]);
-				SameLine();
-				Text("%s", favs[i].name.c_str());
-				SameLine();
-				if (SmallButton("Remove")) {
-					Palette::RemoveFavourite(i, g_favMessage);
+				if (SwatchButton("##mine", mine[i])) {
+					UseSwatch(a_v, mine[i]);
+					picked = true;
+				}
+				if (BeginPopupContextItem("##minemenu")) {
+					Text("%s", mine[i].name.c_str());
+					if (mine[i].hasRgb) {
+						SameLine();
+						TextColored(kGrey, "#%s", Palette::Hex(mine[i].rgb).c_str());
+					}
+					SetNextItemWidth(200.0f);
+					InputText("##rename", g_renameBuf, sizeof(g_renameBuf));
+					SameLine();
+					if (SmallButton("Rename") && g_renameBuf[0]) {
+						Palette::Rename(i, g_renameBuf, g_palMessage);
+						g_renameBuf[0] = 0;
+						CloseCurrentPopup();
+					}
+					if (MenuItem("Move earlier", nullptr, false, i > 0)) {
+						Palette::Move(i, -1, g_palMessage);
+					}
+					if (MenuItem("Move later", nullptr, false, i + 1 < mine.size())) {
+						Palette::Move(i, +1, g_palMessage);
+					}
+					if (MenuItem("Set to the current skin colour")) {
+						Palette::Replace(i, CurrentSwatch(a_v, mine[i].name.c_str()), g_palMessage);
+					}
+					if (MenuItem("Remove")) {
+						Palette::Remove(i, g_palMessage);
+					}
+					EndPopup();
 				}
 				PopID();
 			}
-			SetNextItemWidth(-160.0f);
-			InputText("##favname", g_favName, sizeof(g_favName));
-			SameLine();
-			if (Button("Add current colour")) {
-				Palette::Swatch s;
-				s.name = g_favName;
-				s.tone = a_v.tone;
-				std::copy_n(a_v.color, 3, s.color);
-				Palette::AddFavourite(s, g_favMessage);
+
+			// add a colour: picker (RGB / HSV / hex) or typed hex
+			Spacing();
+			Text("Add a colour");
+			SetNextItemWidth(-1.0f);
+			if (ColorEdit3("##newcolor", g_newColor, ImGuiColorEditFlags_DisplayRGB | ImGuiColorEditFlags_PickerHueBar)) {
+				std::snprintf(g_newHex, sizeof(g_newHex), "%s", Palette::Hex(g_newColor).c_str());
 			}
-			Tip("Saves the current skin tone and skin colour as a favourite (Favourites.json), for every character and save.");
-			if (!g_favMessage.empty()) {
-				TextColored(kGrey, "%s", g_favMessage.c_str());
+			Tip("Click the colour square for the full picker with RGB, HSV and Hex, like RaceMenu.");
+			Text("Hex");
+			SameLine();
+			SetNextItemWidth(90.0f);
+			if (InputText("##newhex", g_newHex, sizeof(g_newHex))) {
+				Palette::ParseHex(g_newHex, g_newColor);
+			}
+			SameLine();
+			Text("Name");
+			SameLine();
+			SetNextItemWidth(-1.0f);
+			InputText("##newname", g_newName, sizeof(g_newName));
+			if (Button("Add to palette")) {
+				Palette::Add(Palette::FromRgb(g_newName[0] ? g_newName : "Colour", g_newColor), g_palMessage);
+			}
+			Tip("Adds this colour to your palette (Palette.json). It is there in every save, for every character.");
+			SameLine();
+			if (Button("Use now")) {
+				UseSwatch(a_v, Palette::FromRgb("picked", g_newColor));
+				picked = true;
+			}
+			Tip("Puts this colour on the character without adding it to the palette.");
+			SameLine();
+			if (Button("Add current skin")) {
+				Palette::Add(CurrentSwatch(a_v, g_newName[0] ? g_newName : "My colour"), g_palMessage);
+			}
+			Tip("Adds the character's current skin colour (exact colour, or skin tone + colour) to your palette.");
+			if (!g_palMessage.empty()) {
+				TextColored(kGrey, "%s", g_palMessage.c_str());
+			}
+
+			Spacing();
+			TextColored(kGrey, "Recommended (sets skin tone + skin colour)");
+			const auto& rec = Palette::Recommended();
+			for (std::size_t i = 0; i < rec.size(); ++i) {
+				if (i % 8 != 0) {
+					SameLine();
+				}
+				if (SwatchButton(std::format("##rec{}", i).c_str(), rec[i])) {
+					UseSwatch(a_v, rec[i]);
+					picked = true;
+				}
 			}
 			return picked;
+		}
+
+		std::string g_lookMessage;
+
+		void MyLookSection(const Target& a_target)
+		{
+			if (a_target.id != 0x14) {
+				return;
+			}
+			SeparatorText("My look in every save");
+			TextColored(kGrey, "Saves the player's current settings and puts them back in every save, also new games.");
+			if (Button("For every character I play")) {
+				SavePlayerLook(false, g_lookMessage);
+			}
+			Tip("Saved as preset \"My look\" and assigned to the player. Every save and every character uses it, "
+				"unless that character has its own look.");
+			SameLine();
+			const auto name = PlayerName();
+			BeginDisabled(name.empty());
+			if (Button(name.empty() ? "Only this character" : std::format("Only {}", name).c_str())) {
+				SavePlayerLook(true, g_lookMessage);
+			}
+			EndDisabled();
+			Tip("Saved as preset \"My look - <name>\" for this character only (found by name). Wins over the look for every character.");
+			for (auto& e : Assign::List()) {
+				if (e.key != "player" && e.key != Assign::PlayerKey(name)) {
+					continue;
+				}
+				PushID(e.key.c_str());
+				TextColored(kGreen, "%s -> %s", e.name.c_str(), e.preset.c_str());
+				SameLine();
+				if (SmallButton("Stop")) {
+					Unassign(e.key, g_lookMessage);
+				}
+				PopID();
+			}
+			if (!g_lookMessage.empty()) {
+				TextColored(kGrey, "%s", g_lookMessage.c_str());
+			}
+			TextColored(kGrey, "After changing sliders, press the button again to store the new look.");
 		}
 
 		float g_radius{ 1000.0f };
@@ -295,19 +421,33 @@ namespace FMST::UI
 			bool changed = false;
 
 			SeparatorText("Mode");
-			changed |= RadioButton("Shader (fast)", &v.mode, kShaderMode);
-			Tip("Changes the skin shader values. Light and instant, but the darkest it gets is limited by the texture.");
+			changed |= RadioButton("Texture (recommended)", &v.mode, kTextureMode);
+			Tip("Makes a recoloured copy of the skin textures in memory while you play. Can go fully black, keeps makeup, "
+				"exact colours and smooth / sharp. Takes a moment per change and uses more video memory.");
 			SameLine();
-			changed |= RadioButton("Texture (strongest)", &v.mode, kTextureMode);
-			Tip("Makes a recoloured copy of the skin textures in memory while you play. Can go fully black and keeps makeup. "
-				"Takes a moment per change and uses more video memory.");
+			changed |= RadioButton("Shader (fast, experimental)", &v.mode, kShaderMode);
+			Tip("Changes the skin shader values. Light and instant, but the darkest it gets is limited by the texture, "
+				"and the face can turn too dark. Texture mode is better.");
 
 			SeparatorText("Skin");
+			if (v.mode == kTextureMode) {
+				changed |= Checkbox("Exact colour", &v.exactColor);
+				Tip("The mod measures the skin texture and makes its average colour exactly the colour you pick. "
+					"Palette colours with a hex code switch this on. Skin tone and Skin colour are not used then.");
+				if (v.exactColor) {
+					Text("Skin colour (exact)");
+					SetNextItemWidth(-1.0f);
+					changed |= ColorEdit3("##target", v.target, ImGuiColorEditFlags_DisplayRGB | ImGuiColorEditFlags_PickerHueBar);
+					Tip("The average colour the skin texture gets. Click the square for RGB, HSV and Hex.");
+				}
+			}
+			BeginDisabled(v.mode == kTextureMode && v.exactColor);
 			changed |= Slider("Skin tone", "##tone", &v.tone, 0.0f, 2.0f,
 				v.mode == kTextureMode ? "Below 1 darker, above 1 lighter. 0 is fully black." :
 										 "Below 1 darker, above 1 lighter. 0 is the darkest the skin texture allows.");
 			changed |= ColorRow("Skin colour", "##color", v.color,
 				"Multiplies the skin colour. White = unchanged. Try a dark warm or cool tint.");
+			EndDisabled();
 			if (PaletteSection(v)) {
 				changed = true;
 			}
@@ -322,6 +462,18 @@ namespace FMST::UI
 					"Above 1 makes the dark parts deeper while light parts stay. Below 1 makes the skin flatter.");
 				changed |= Slider("Saturation", "##saturation", &v.saturation, 0.0f, 2.0f,
 					"0 is grey skin, 1 is unchanged, above 1 is more colourful. Lower it if dark skin looks too red or brown.");
+
+				SeparatorText("Texture detail");
+				changed |= Slider("Smooth  <-  0  ->  Sharp", "##detail", &v.detail, -1.0f, 1.0f,
+					"Below 0 blurs the skin texture: softer skin, fewer spots and pores. Above 0 sharpens it: more detail. "
+					"Strong sharpening also shows texture compression blocks.");
+				if (std::fabs(v.detail) > 0.001f) {
+					changed |= Slider("Detail size", "##detailsize", &v.detailSize, 0.25f, 4.0f,
+						"Which details smooth / sharp works on: 1 = pores and small spots, higher = bigger patches. "
+						"It scales with the texture size, so 2K and 4K skins look the same.");
+				}
+				changed |= Checkbox("Shine follows smoothness", &v.glossFollows);
+				Tip("Smoother skin gets a softer, bigger shine; sharper skin a smaller, crisper one. Gloss and Shine size still work on top.");
 			}
 
 			SeparatorText("Face");
@@ -359,6 +511,8 @@ namespace FMST::UI
 				"Colour of the shine. White = unchanged.");
 			changed |= Slider("Shine size", "##shinesize", &v.shineSize, 0.25f, 3.0f,
 				"Size of the shine spot (reflection of lights). Above 1 bigger and softer, below 1 smaller and sharper.");
+
+			MyLookSection(target);
 
 			SeparatorText("Presets");
 			if (PresetSection(v)) {

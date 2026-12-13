@@ -2,7 +2,7 @@
 includes("lib/commonlibsse-ng")
 
 set_project("FM-SkinTone")
-set_version("0.7.1")
+set_version("0.8.0")
 set_license("MIT")
 set_languages("c++23")
 
@@ -10,7 +10,7 @@ add_rules("mode.debug", "mode.releasedbg")
 
 -- DirectXTex: decode, recolour and upload the skin textures in texture mode
 add_requires("directxtex", { configs = { dx12 = false } })
--- nlohmann_json: Assignments.json
+-- nlohmann_json: Assignments.json, Palette.json
 add_requires("nlohmann_json")
 
 target("FM-SkinTone")

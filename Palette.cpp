@@ -1,9 +1,9 @@
 #include "Palette.h"
+#include "SafeFile.h"
 
 #include <nlohmann/json.hpp>
 
 #include <filesystem>
-#include <fstream>
 
 namespace FMST::Palette
 {
@@ -12,12 +12,100 @@ namespace FMST::Palette
 		namespace fs = std::filesystem;
 		using json = nlohmann::json;
 
-		std::vector<Swatch> g_favourites;
+		std::vector<Swatch> g_mine;
 		bool g_loaded{ false };
+
+		static constexpr float kBase[3]{ 0.86f, 0.70f, 0.60f };  // an average light skin texture
+
+		// version of the built-in colours put into your palette once (so deleting one is final)
+		constexpr int kSeedVersion = 1;
+
+		struct Seed
+		{
+			const char* name;
+			const char* hex;
+		};
+		// the colours picked for this mod's first palette (0.8)
+		constexpr Seed kSeeds[]{
+			{ "Taupe", "876A62" },
+			{ "Light taupe", "9F847D" },
+			{ "Porcelain pink", "F9DBCF" },
+			{ "Cool taupe", "7D625D" },
+			{ "Warm tan", "B48372" },
+			{ "Chestnut", "7C5144" },
+			{ "Ash taupe", "98827D" },
+			{ "Ivory", "FDEBDE" },
+			{ "Mauve taupe", "816560" },
+			{ "Soft taupe", "7D635D" },
+			{ "Cocoa taupe", "82645D" },
+		};
 
 		fs::path File()
 		{
-			return fs::path("Data") / "SKSE" / "Plugins" / "FM-SkinTone" / "Favourites.json";
+			return fs::path("Data") / "SKSE" / "Plugins" / "FM-SkinTone" / "Palette.json";
+		}
+
+		fs::path OldFile()
+		{
+			return fs::path("Data") / "SKSE" / "Plugins" / "FM-SkinTone" / "Favourites.json";  // 0.7
+		}
+
+		float Num(const json& a_item, const char* a_key, float a_default, float a_lo, float a_hi)
+		{
+			const auto it = a_item.find(a_key);
+			if (it == a_item.end() || !it->is_number()) {
+				return a_default;
+			}
+			const float x = it->get<float>();
+			return std::isfinite(x) ? std::clamp(x, a_lo, a_hi) : a_default;
+		}
+
+		Swatch FromJson(const json& a_item)
+		{
+			Swatch s;
+			s.name = a_item.value("name", std::string("Colour"));
+			if (a_item.contains("hex") && a_item["hex"].is_string()) {
+				float rgb[3];
+				if (ParseHex(a_item["hex"].get<std::string>(), rgb)) {
+					auto made = FromRgb(s.name, rgb);
+					return made;
+				}
+			}
+			s.tone = Num(a_item, "tone", 1.0f, 0.0f, 3.0f);
+			if (a_item.contains("color") && a_item["color"].is_array()) {
+				const auto& c = a_item["color"];
+				for (int i = 0; i < 3 && i < static_cast<int>(c.size()); ++i) {
+					if (c[i].is_number()) {
+						const float x = c[i].get<float>();
+						s.color[i] = std::isfinite(x) ? std::clamp(x, 0.0f, 2.0f) : 1.0f;
+					}
+				}
+			}
+			return s;
+		}
+
+		json ToJson(const Swatch& a_s)
+		{
+			json item{ { "name", a_s.name } };
+			if (a_s.hasRgb) {
+				item["hex"] = "#" + Hex(a_s.rgb);
+			} else {
+				item["tone"] = a_s.tone;
+				item["color"] = { a_s.color[0], a_s.color[1], a_s.color[2] };
+			}
+			return item;
+		}
+
+		bool SaveFile(std::string& a_message)
+		{
+			json root;
+			root["version"] = 1;
+			root["seeded"] = kSeedVersion;
+			root["colours"] = json::array();
+			for (auto& s : g_mine) {
+				root["colours"].push_back(ToJson(s));
+			}
+			return SafeFile::Write(File(), root.dump(2) + "\n", a_message);
 		}
 
 		void LoadOnce()
@@ -26,44 +114,46 @@ namespace FMST::Palette
 				return;
 			}
 			g_loaded = true;
-			std::ifstream in(File());
-			if (!in) {
-				return;
-			}
-			try {
-				const auto root = json::parse(in);
-				for (auto& item : root.value("favourites", json::array())) {
-					Swatch s;
-					s.name = item.value("name", "Favourite");
-					s.tone = std::clamp(item.value("tone", 1.0f), 0.0f, 2.0f);
-					auto c = item.value("color", std::vector<float>{ 1.0f, 1.0f, 1.0f });
-					for (int i = 0; i < 3 && i < static_cast<int>(c.size()); ++i) {
-						s.color[i] = std::clamp(c[i], 0.0f, 2.0f);
+			int seeded = 0;
+			const auto valid = [](const std::string& a_text) { return json::accept(a_text); };
+			if (auto text = SafeFile::Read(File(), valid)) {
+				try {
+					const auto root = json::parse(*text);
+					seeded = root.value("seeded", 0);
+					for (auto& item : root.value("colours", json::array())) {
+						g_mine.push_back(FromJson(item));
 					}
-					g_favourites.push_back(s);
+				} catch (const std::exception& e) {
+					logger::error("Palette.json could not be read: {}", e.what());
 				}
-			} catch (const std::exception& e) {
-				logger::error("Favourites.json could not be read: {}", e.what());
+			} else if (auto old = SafeFile::Read(OldFile(), valid)) {
+				// 0.7 favourites move into the palette
+				try {
+					const auto root = json::parse(*old);
+					for (auto& item : root.value("favourites", json::array())) {
+						g_mine.push_back(FromJson(item));
+					}
+					logger::info("Moved {} favourite(s) from Favourites.json into the palette", g_mine.size());
+				} catch (const std::exception& e) {
+					logger::error("Favourites.json could not be read: {}", e.what());
+				}
 			}
-		}
-
-		bool Save(std::string& a_message)
-		{
-			json root;
-			root["version"] = 1;
-			root["favourites"] = json::array();
-			for (auto& s : g_favourites) {
-				root["favourites"].push_back({ { "name", s.name }, { "tone", s.tone }, { "color", { s.color[0], s.color[1], s.color[2] } } });
+			if (seeded < kSeedVersion) {
+				for (auto& seed : kSeeds) {
+					float rgb[3];
+					if (!ParseHex(seed.hex, rgb)) {
+						continue;
+					}
+					const bool have = std::ranges::any_of(g_mine, [&](const Swatch& a_s) { return a_s.hasRgb && Hex(a_s.rgb) == seed.hex; });
+					if (!have) {
+						g_mine.push_back(FromRgb(seed.name, rgb));
+					}
+				}
+				std::string msg;
+				if (!SaveFile(msg)) {
+					logger::warn("{}", msg);
+				}
 			}
-			std::error_code ec;
-			fs::create_directories(File().parent_path(), ec);
-			std::ofstream out(File(), std::ios::trunc);
-			if (!out) {
-				a_message = "Could not write Favourites.json.";
-				return false;
-			}
-			out << root.dump(2) << '\n';
-			return true;
 		}
 	}
 
@@ -87,43 +177,137 @@ namespace FMST::Palette
 		return list;
 	}
 
-	std::vector<Swatch> Favourites()
+	Swatch FromRgb(const std::string& a_name, const float a_rgb[3])
 	{
-		LoadOnce();
-		return g_favourites;
+		Swatch s;
+		s.name = a_name;
+		s.hasRgb = true;
+		float m[3];
+		for (int c = 0; c < 3; ++c) {
+			s.rgb[c] = std::clamp(a_rgb[c], 0.0f, 1.0f);
+			m[c] = s.rgb[c] / kBase[c];
+		}
+		// tone = the largest multiplier, colour = the rest, so tone x colour x the average skin = the picked colour
+		s.tone = std::clamp(std::max({ m[0], m[1], m[2] }), 0.0f, 3.0f);
+		for (int c = 0; c < 3; ++c) {
+			s.color[c] = s.tone > 0.001f ? std::clamp(m[c] / s.tone, 0.0f, 2.0f) : 1.0f;
+		}
+		return s;
 	}
 
-	bool AddFavourite(const Swatch& a_swatch, std::string& a_message)
+	std::string Hex(const float a_rgb[3])
 	{
-		LoadOnce();
-		g_favourites.push_back(a_swatch);
-		if (!Save(a_message)) {
+		auto b = [](float a_v) { return static_cast<int>(std::clamp(a_v, 0.0f, 1.0f) * 255.0f + 0.5f); };
+		return std::format("{:02X}{:02X}{:02X}", b(a_rgb[0]), b(a_rgb[1]), b(a_rgb[2]));
+	}
+
+	bool ParseHex(const std::string& a_text, float a_rgb[3])
+	{
+		std::string t;
+		for (char c : a_text) {
+			if (c != '#' && c != ' ') {
+				t.push_back(c);
+			}
+		}
+		if (t.size() != 6 || !std::ranges::all_of(t, [](unsigned char c) { return std::isxdigit(c) != 0; })) {
 			return false;
 		}
-		a_message = "Added to favourites.";
+		for (int c = 0; c < 3; ++c) {
+			a_rgb[c] = static_cast<float>(std::stoi(t.substr(c * 2, 2), nullptr, 16)) / 255.0f;
+		}
 		return true;
 	}
 
-	bool RemoveFavourite(std::size_t a_index, std::string& a_message)
+	std::vector<Swatch> Mine()
 	{
 		LoadOnce();
-		if (a_index >= g_favourites.size()) {
+		return g_mine;
+	}
+
+	bool Add(const Swatch& a_swatch, std::string& a_message)
+	{
+		LoadOnce();
+		if (g_mine.size() >= 200) {
+			a_message = "The palette is full (200 colours). Remove some first.";
 			return false;
 		}
-		g_favourites.erase(g_favourites.begin() + static_cast<std::ptrdiff_t>(a_index));
-		if (!Save(a_message)) {
+		g_mine.push_back(a_swatch);
+		if (!SaveFile(a_message)) {
+			g_mine.pop_back();
 			return false;
 		}
-		a_message = "Removed from favourites.";
+		a_message = "Added \"" + a_swatch.name + "\" to your palette.";
+		return true;
+	}
+
+	bool Remove(std::size_t a_index, std::string& a_message)
+	{
+		LoadOnce();
+		if (a_index >= g_mine.size()) {
+			return false;
+		}
+		const auto removed = g_mine[a_index];
+		g_mine.erase(g_mine.begin() + static_cast<std::ptrdiff_t>(a_index));
+		if (!SaveFile(a_message)) {
+			g_mine.insert(g_mine.begin() + static_cast<std::ptrdiff_t>(a_index), removed);
+			return false;
+		}
+		a_message = "Removed \"" + removed.name + "\".";
+		return true;
+	}
+
+	bool Rename(std::size_t a_index, const std::string& a_name, std::string& a_message)
+	{
+		LoadOnce();
+		if (a_index >= g_mine.size() || a_name.empty()) {
+			return false;
+		}
+		const auto old = g_mine[a_index].name;
+		g_mine[a_index].name = a_name;
+		if (!SaveFile(a_message)) {
+			g_mine[a_index].name = old;
+			return false;
+		}
+		a_message = "Renamed to \"" + a_name + "\".";
+		return true;
+	}
+
+	bool Move(std::size_t a_index, int a_by, std::string& a_message)
+	{
+		LoadOnce();
+		const auto to = static_cast<std::ptrdiff_t>(a_index) + a_by;
+		if (a_index >= g_mine.size() || to < 0 || to >= static_cast<std::ptrdiff_t>(g_mine.size())) {
+			return false;
+		}
+		std::swap(g_mine[a_index], g_mine[static_cast<std::size_t>(to)]);
+		if (!SaveFile(a_message)) {
+			std::swap(g_mine[a_index], g_mine[static_cast<std::size_t>(to)]);
+			return false;
+		}
+		a_message.clear();
+		return true;
+	}
+
+	bool Replace(std::size_t a_index, const Swatch& a_swatch, std::string& a_message)
+	{
+		LoadOnce();
+		if (a_index >= g_mine.size()) {
+			return false;
+		}
+		const auto old = g_mine[a_index];
+		g_mine[a_index] = a_swatch;
+		if (!SaveFile(a_message)) {
+			g_mine[a_index] = old;
+			return false;
+		}
+		a_message = "Updated \"" + a_swatch.name + "\".";
 		return true;
 	}
 
 	void Preview(const Swatch& a_swatch, float a_out[3])
 	{
-		static constexpr float kBase[3]{ 0.86f, 0.70f, 0.60f };  // an average light skin
 		for (int c = 0; c < 3; ++c) {
-			const float b = std::clamp(kBase[c] * a_swatch.tone * a_swatch.color[c], 0.0f, 1.0f);
-			a_out[c] = b;
+			a_out[c] = a_swatch.hasRgb ? a_swatch.rgb[c] : std::clamp(kBase[c] * a_swatch.tone * a_swatch.color[c], 0.0f, 1.0f);
 		}
 	}
 }

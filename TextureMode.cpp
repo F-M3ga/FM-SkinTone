@@ -175,6 +175,161 @@ namespace FMST::Tex
 			}
 		};
 
+		// ---------------------------------------------------------------- exact colour
+		// average colour of a texture's skin area after the curve (empty, black areas left out)
+		std::optional<std::array<float, 3>> Average(const DirectX::Image& a_img, const Params& a_p)
+		{
+			const Curve curve(a_p);
+			double sum[3]{};
+			int n = 0;
+			float px[3];
+			for (int j = 0; j < 96; ++j) {
+				for (int i = 0; i < 96; ++i) {
+					const auto x = std::min(a_img.width - 1, static_cast<std::size_t>((i + 0.5f) / 96.0f * a_img.width));
+					const auto y = std::min(a_img.height - 1, static_cast<std::size_t>((j + 0.5f) / 96.0f * a_img.height));
+					const auto* in = a_img.pixels + y * a_img.rowPitch + x * 4;
+					if (in[0] + in[1] + in[2] < 15) {
+						continue;
+					}
+					curve.Apply(in, px);
+					for (int c = 0; c < 3; ++c) {
+						sum[c] += px[c];
+					}
+					++n;
+				}
+			}
+			if (n < 16) {
+				return std::nullopt;
+			}
+			return std::array<float, 3>{ float(sum[0] / n), float(sum[1] / n), float(sum[2] / n) };
+		}
+
+		Params ResolveExact(const DirectX::Image& a_img, const Params& a_p)
+	{
+		if (!a_p.exact) {
+			return a_p;
+		}
+		Params p = a_p;
+		p.exact = false;
+		p.tone = 1.0f;
+		p.opacity = 1.0f;  // measure the full recolour; opacity mixes afterwards
+		for (int c = 0; c < 3; ++c) {
+			p.color[c] = 1.0f;
+		}
+		// two rounds: the second one corrects for pixels that hit white or black in the first
+		for (int round = 0; round < 2; ++round) {
+			const auto avg = Average(a_img, p);
+			if (!avg) {
+				return a_p;
+			}
+			for (int c = 0; c < 3; ++c) {
+				const float want = std::clamp(a_p.target[c], 0.0f, 1.0f);
+				p.color[c] = std::clamp(p.color[c] * want / std::max((*avg)[c], 0.004f), 0.0f, 8.0f);
+			}
+		}
+		// fine-tune on top (the face's own tone and colour, or the skin tone slider)
+		const float tone = std::clamp(a_p.tone, 0.0f, 3.0f);
+		for (int c = 0; c < 3; ++c) {
+			p.color[c] = std::clamp(p.color[c] * tone * std::clamp(a_p.color[c], 0.0f, 8.0f), 0.0f, 8.0f);
+		}
+		p.opacity = a_p.opacity;
+		return p;
+	}
+
+		// ---------------------------------------------------------------- smooth / sharp
+		// box blur of the colour channels (alpha untouched); three rounds look like a soft gaussian
+		void BoxH(const std::uint8_t* a_src, std::uint8_t* a_dst, std::size_t a_w, std::size_t a_h, std::size_t a_pitch, int a_r)
+		{
+			const int w = static_cast<int>(a_w);
+			const int win = 2 * a_r + 1;
+			for (std::size_t y = 0; y < a_h; ++y) {
+				const std::uint8_t* s = a_src + y * a_pitch;
+				std::uint8_t* d = a_dst + y * a_pitch;
+				for (int c = 0; c < 3; ++c) {
+					int sum = 0;
+					for (int k = -a_r; k <= a_r; ++k) {
+						sum += s[std::clamp(k, 0, w - 1) * 4 + c];
+					}
+					for (int x = 0; x < w; ++x) {
+						d[x * 4 + c] = static_cast<std::uint8_t>((sum + win / 2) / win);
+						sum += s[std::min(x + a_r + 1, w - 1) * 4 + c] - s[std::max(x - a_r, 0) * 4 + c];
+					}
+				}
+				for (int x = 0; x < w; ++x) {
+					d[x * 4 + 3] = s[x * 4 + 3];
+				}
+			}
+		}
+
+		void BoxV(const std::uint8_t* a_src, std::uint8_t* a_dst, std::size_t a_w, std::size_t a_h, std::size_t a_pitch, int a_r)
+		{
+			const int h = static_cast<int>(a_h);
+			const int win = 2 * a_r + 1;
+			const std::size_t n = a_w * 4;
+			std::vector<int> sum(n, 0);
+			auto row = [&](int a_y) { return a_src + static_cast<std::size_t>(std::clamp(a_y, 0, h - 1)) * a_pitch; };
+			for (int k = -a_r; k <= a_r; ++k) {
+				const auto* r = row(k);
+				for (std::size_t i = 0; i < n; ++i) {
+					sum[i] += r[i];
+				}
+			}
+			for (int y = 0; y < h; ++y) {
+				std::uint8_t* d = a_dst + static_cast<std::size_t>(y) * a_pitch;
+				const std::uint8_t* self = row(y);
+				for (std::size_t i = 0; i < n; ++i) {
+					d[i] = (i & 3) == 3 ? self[i] : static_cast<std::uint8_t>((sum[i] + win / 2) / win);
+				}
+				const auto* add = row(y + a_r + 1);
+				const auto* sub = row(y - a_r);
+				for (std::size_t i = 0; i < n; ++i) {
+					sum[i] += add[i] - sub[i];
+				}
+			}
+		}
+
+		// a_detail: -1 smooth .. 1 sharp. The radius grows with the texture size, so a 2K and a 4K
+		// texture look the same in game.
+		void Detail(DirectX::ScratchImage& a_img, float a_detail, float a_size)
+		{
+			const float amount = std::clamp(a_detail, -1.0f, 1.0f);
+			if (std::fabs(amount) < 0.01f) {
+				return;
+			}
+			const DirectX::Image* img = a_img.GetImage(0, 0, 0);
+			const std::size_t w = img->width;
+			const std::size_t h = img->height;
+			if (w < 8 || h < 8) {
+				return;
+			}
+			const float px = 1.5f * std::clamp(a_size, 0.25f, 4.0f) * static_cast<float>(std::max(w, h)) / 2048.0f;
+			const int r = std::clamp(static_cast<int>(px + 0.5f), 1, 64);
+
+			const std::size_t bytes = img->rowPitch * h;
+			std::vector<std::uint8_t> a(bytes), b(bytes);
+			BoxH(img->pixels, a.data(), w, h, img->rowPitch, r);
+			BoxV(a.data(), b.data(), w, h, img->rowPitch, r);
+			BoxH(b.data(), a.data(), w, h, img->rowPitch, r);
+			BoxV(a.data(), b.data(), w, h, img->rowPitch, r);
+			BoxH(b.data(), a.data(), w, h, img->rowPitch, r);
+			BoxV(a.data(), b.data(), w, h, img->rowPitch, r);
+			const std::uint8_t* blur = b.data();
+
+			// smooth: towards the blur. Sharp: away from it (unsharp mask), at most 1.5x the detail.
+			const float k = amount < 0.0f ? amount : amount * 1.5f;
+			for (std::size_t y = 0; y < h; ++y) {
+				std::uint8_t* p = img->pixels + y * img->rowPitch;
+				const std::uint8_t* q = blur + y * img->rowPitch;
+				for (std::size_t x = 0; x < w; ++x, p += 4, q += 4) {
+					for (int c = 0; c < 3; ++c) {
+						const float o = p[c];
+						const float v = o + (o - q[c]) * k;
+						p[c] = static_cast<std::uint8_t>(std::clamp(v, 0.0f, 255.0f) + 0.5f);
+					}
+				}
+			}
+		}
+
 		void Recolour(const DirectX::Image& a_src, DirectX::ScratchImage& a_dst, const Params& a_p)
 		{
 			if (FAILED(a_dst.Initialize2D(a_src.format, a_src.width, a_src.height, 1, 1))) {
@@ -362,7 +517,7 @@ namespace FMST::Tex
 			}
 			const DirectX::Image* src = decoded->GetImage(0, 0, 0);
 
-			Params params = a_job.params;
+			Params params = ResolveExact(*src, a_job.params);
 			if (a_job.match.on && a_job.match.strength > 0.0f) {
 				auto body = Decode(a_job.match.bodyPath, a_job.bodyFile);
 				auto tint = a_job.match.faceTintPath.empty() ? nullptr : Decode(a_job.match.faceTintPath, a_job.tintFile);
@@ -373,7 +528,9 @@ namespace FMST::Tex
 				}
 				src = decoded->GetImage(0, 0, 0);
 				if (body) {
-					if (auto target = BodyAverage(*body->GetImage(0, 0, 0), a_job.match)) {
+					Match m = a_job.match;
+					m.bodyParams = ResolveExact(*body->GetImage(0, 0, 0), m.bodyParams);  // the body as it will really look
+					if (auto target = BodyAverage(*body->GetImage(0, 0, 0), m)) {
 						const auto k = FaceCorrection(*src, tint ? tint->GetImage(0, 0, 0) : nullptr, params, a_job.match, *target);
 						for (int c = 0; c < 3; ++c) {
 							params.color[c] *= k[c];
@@ -385,6 +542,7 @@ namespace FMST::Tex
 
 			DirectX::ScratchImage coloured;
 			Recolour(*src, coloured, params);
+			Detail(coloured, params.detail, params.detailSize);
 
 			auto mips = std::make_shared<DirectX::ScratchImage>();
 			if (FAILED(DirectX::GenerateMipMaps(*coloured.GetImage(0, 0, 0), kFilter, 0, *mips))) {

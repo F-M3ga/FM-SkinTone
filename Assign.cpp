@@ -1,4 +1,5 @@
 #include "Assign.h"
+#include "SafeFile.h"
 
 #include <nlohmann/json.hpp>
 
@@ -14,6 +15,7 @@ namespace FMST::Assign
 
 		std::mutex g_lock;
 		std::vector<Entry> g_entries;
+		std::string g_playerName;  // guarded by g_lock
 
 		fs::path File()
 		{
@@ -22,7 +24,7 @@ namespace FMST::Assign
 
 		RE::FormID Resolve(const std::string& a_key)
 		{
-			if (a_key == "player") {
+			if (a_key == "player" || a_key.starts_with("player:")) {
 				return 0x14;
 			}
 			const auto bar = a_key.find('|');
@@ -49,23 +51,7 @@ namespace FMST::Assign
 			for (auto& e : g_entries) {
 				root["assignments"].push_back({ { "character", e.key }, { "name", e.name }, { "preset", e.preset } });
 			}
-			std::error_code ec;
-			fs::create_directories(File().parent_path(), ec);
-			const auto tmp = fs::path(File()).concat(".tmp");
-			{
-				std::ofstream out(tmp, std::ios::trunc);
-				if (!out) {
-					a_message = "Could not write Assignments.json.";
-					return false;
-				}
-				out << root.dump(2) << '\n';
-			}
-			fs::rename(tmp, File(), ec);  // replace in one step, so a crash never leaves half a file
-			if (ec) {
-				a_message = "Could not write Assignments.json.";
-				return false;
-			}
-			return true;
+			return SafeFile::Write(File(), root.dump(2) + "\n", a_message);
 		}
 	}
 
@@ -90,10 +76,10 @@ namespace FMST::Assign
 	void Load()
 	{
 		std::vector<Entry> entries;
-		std::ifstream in(File());
-		if (in) {
+		const auto text = SafeFile::Read(File(), [](const std::string& a_text) { return json::accept(a_text); });
+		if (text) {
 			try {
-				const auto root = json::parse(in);
+				const auto root = json::parse(*text);
 				for (auto& item : root.value("assignments", json::array())) {
 					Entry e;
 					e.key = item.value("character", "");
@@ -117,12 +103,37 @@ namespace FMST::Assign
 		g_entries = std::move(entries);
 	}
 
+	std::string PlayerKey(const std::string& a_playerName)
+	{
+		return "player:" + a_playerName;
+	}
+
+	void SetPlayerName(const std::string& a_name)
+	{
+		std::lock_guard lock(g_lock);
+		g_playerName = a_name;
+	}
+
+	std::string PlayerName()
+	{
+		std::lock_guard lock(g_lock);
+		return g_playerName;
+	}
+
 	std::optional<std::string> PresetFor(RE::FormID a_refId, RE::FormID a_baseId)
 	{
 		std::lock_guard lock(g_lock);
+		if (a_refId == 0x14 && !g_playerName.empty()) {
+			const auto own = "player:" + g_playerName;  // this player character's own look first
+			for (auto& e : g_entries) {
+				if (e.key == own) {
+					return e.preset;
+				}
+			}
+		}
 		// the character itself wins over its base (a base assignment covers every copy of an NPC)
 		for (auto& e : g_entries) {
-			if (e.id != 0 && e.id == a_refId) {
+			if (e.id != 0 && e.id == a_refId && !e.key.starts_with("player:")) {
 				return e.preset;
 			}
 		}

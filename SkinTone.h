@@ -21,7 +21,7 @@ namespace FMST
 
 	struct Values
 	{
-		int mode{ kShaderMode };
+		int mode{ kTextureMode };  // 0.8: texture mode is the default (shader mode can turn the face too dark)
 
 		// both modes
 		float tone{ 1.0f };                  // 0 = darkest, 1 = unchanged, 2 = lighter
@@ -57,7 +57,17 @@ namespace FMST
 		// 0.7 (new fields only at the end: co-save layout)
 		float shineSize{ 1.0f };      // size of the shine spot: >1 bigger and softer, <1 smaller and sharper
 		bool recolorMakeup{ false };  // texture mode: also recolour the face tint (makeup) of NPCs
+
+		// 0.8
+		bool exactColor{ false };                    // texture mode: the skin's average colour becomes `target`
+		float target[3]{ 0.53f, 0.42f, 0.38f };      // that colour (0..1, as a colour picker shows it)
+		float detail{ 0.0f };                        // texture mode: -1 smooth (blur) .. 0 unchanged .. 1 sharp
+		float detailSize{ 1.0f };                    // size of the details that smooth / sharp works on
+		bool glossFollows{ true };                   // smoother skin gets a softer, bigger shine; sharper a smaller one
 	};
+
+	// every value inside its allowed range; broken numbers (NaN, inf) back to their default
+	void Sanitize(Values& a_values);
 	static_assert(std::is_trivially_copyable_v<Values>);
 
 	struct Target
@@ -112,4 +122,9 @@ namespace FMST
 	std::optional<std::string> AssignedPreset(const Target& a_target);
 	bool AssignPreset(const std::string& a_preset, std::string& a_message);  // to the selected character, and apply now
 	bool Unassign(const std::string& a_key, std::string& a_message);
+
+	// "My look": saves the player's current settings as a preset and assigns it to the player in every save.
+	// a_thisCharacterOnly: only this player character (by name), not every character you play
+	bool SavePlayerLook(bool a_thisCharacterOnly, std::string& a_message);
+	std::string PlayerName();
 }

@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cstring>
 #include <format>
+#include <filesystem>
+#include <functional>
 #include <map>
 #include <set>
 #include <memory>
